@@ -18,9 +18,9 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 25_000;
 /// calling `close` cannot leak the daemon and its Chrome tree indefinitely.
 /// Socket commands and dashboard input reset the timer. Unlike an explicit
 /// timeout, the default never closes a headed browser (including Safari and
-/// iOS WebDriver sessions) or a user-attached browser because those may be in
-/// direct human use that the daemon cannot observe. Provider-owned CDP
-/// browsers remain eligible for cleanup.
+/// iOS WebDriver sessions), a user-attached browser, or a session with a
+/// connected stream client because those may be in direct human use.
+/// Provider-owned CDP browsers remain eligible for cleanup.
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
