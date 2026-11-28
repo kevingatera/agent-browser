@@ -3199,6 +3199,65 @@ impl BrowserManager {
         self.pages.get(self.active_page_index).map(|p| p.tab_id)
     }
 
+    /// The open tabs' ids and labels, for persistence across daemon restarts.
+    pub fn tab_ids_snapshot(&self) -> tab_binding::TabIds {
+        tab_binding::TabIds {
+            next_tab_id: self.next_tab_id,
+            tabs: self
+                .pages
+                .iter()
+                .map(|p| tab_binding::TabIdEntry {
+                    target_id: p.target_id.clone(),
+                    id: p.tab_id,
+                    label: p.label.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Give tabs the ids and labels a previous daemon assigned them. Tabs
+    /// the saved state does not know get fresh ids above every saved one, so
+    /// an id is never reused for a different tab.
+    pub fn restore_tab_ids(&mut self, saved: &tab_binding::TabIds) {
+        let mut next = saved
+            .tabs
+            .iter()
+            .map(|t| t.id.saturating_add(1))
+            .chain([saved.next_tab_id, 1])
+            .max()
+            .unwrap_or(1);
+        let mut labels: HashSet<String> = HashSet::new();
+        let mut unknown = Vec::new();
+        for (index, page) in self.pages.iter_mut().enumerate() {
+            match saved.tabs.iter().find(|t| t.target_id == page.target_id) {
+                Some(entry) => {
+                    page.tab_id = entry.id;
+                    page.label = entry
+                        .label
+                        .clone()
+                        .filter(|label| labels.insert(label.clone()));
+                }
+                None => unknown.push(index),
+            }
+        }
+        for index in unknown {
+            let page = &mut self.pages[index];
+            page.tab_id = next;
+            next += 1;
+            page.label = page.label.take().filter(|l| labels.insert(l.clone()));
+        }
+        self.next_tab_id = next;
+        // List tabs in id order, as the previous daemon did.
+        let active = self
+            .pages
+            .get(self.active_page_index)
+            .map(|p| p.target_id.clone());
+        self.pages.sort_by_key(|p| p.tab_id);
+        if let Some(index) = active.and_then(|t| self.pages.iter().position(|p| p.target_id == t)) {
+            self.active_page_index = index;
+        }
+    }
+
     /// CDP target id for a tab's stable `tab_id`.
     pub fn target_id_for_tab(&self, tab_id: u32) -> Option<&str> {
         self.pages
@@ -5515,6 +5574,51 @@ mod tests {
             None,
             "the session must not silently re-bind to a tab it never opened"
         );
+    }
+
+    /// A restarted daemon gives known tabs their saved ids and labels, gives
+    /// unknown tabs ids above every saved one, and keeps the active tab.
+    #[tokio::test]
+    async fn test_restore_tab_ids_keeps_known_ids_and_never_reuses_old_ones() {
+        let mut mgr = test_manager(vec![
+            page(1, TARGET_A, "https://a.example"),
+            page(2, "TARGET-NEW", "https://new.example"),
+            page(3, TARGET_B, "https://b.example"),
+        ])
+        .await;
+        mgr.active_page_index = 2;
+        let saved = tab_binding::TabIds {
+            next_tab_id: 9,
+            tabs: vec![
+                tab_binding::TabIdEntry {
+                    target_id: TARGET_B.to_string(),
+                    id: 4,
+                    label: Some("docs".to_string()),
+                },
+                tab_binding::TabIdEntry {
+                    target_id: TARGET_A.to_string(),
+                    id: 7,
+                    label: None,
+                },
+            ],
+        };
+        mgr.restore_tab_ids(&saved);
+        let ids: Vec<(u32, &str, Option<&str>)> = mgr
+            .pages
+            .iter()
+            .map(|p| (p.tab_id, p.target_id.as_str(), p.label.as_deref()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                (4, TARGET_B, Some("docs")),
+                (7, TARGET_A, None),
+                (9, "TARGET-NEW", None),
+            ]
+        );
+        assert_eq!(mgr.active_target_id().unwrap(), TARGET_B);
+        assert_eq!(mgr.assign_tab_id(), 10);
+        assert_eq!(mgr.tab_ids_snapshot().next_tab_id, 11);
     }
 
     /// The already-tracked branch: `register_discovered_page` must refresh

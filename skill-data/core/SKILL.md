@@ -242,7 +242,7 @@ agent-browser --session a open https://app.example.com
 agent-browser --session b open https://app.example.com
 ```
 
-When several sessions share one Chrome over `--cdp <port>`, add `--pin-tab` so each session keeps its own tab.
+When several sessions share one Chrome over `--cdp <port>`, add `--pin-tab` so each session keeps its own tab. When several clients (agents, the dashboard, a person) share one session, pin every command with `--tab <ref>`: the session's active tab moves whenever any client runs `tab <ref>`.
 
 ### Iframes and dialogs
 

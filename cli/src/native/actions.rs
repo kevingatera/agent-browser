@@ -712,6 +712,10 @@ pub struct DaemonState {
     pub firefox_poller: Option<bidi::stream::Poller>,
     pub backend_type: BackendType,
     pub ref_map: RefMap,
+    /// Refs of tabs the session moved away from, keyed by CDP target id, so a
+    /// tab switch (by this agent, `--tab`, or another client such as the
+    /// dashboard) does not destroy them. Restored when the tab is active again.
+    tab_refs: HashMap<String, RefMap>,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
     /// Structured `data` for the failure of the command being run.
@@ -884,6 +888,8 @@ pub struct DaemonState {
     pub pin_tab: bool,
     /// Last binding written to disk, so persistence is write-on-change.
     last_persisted_binding: Option<tab_binding::TabBinding>,
+    /// Tab ids and labels last written to `{session}.tabs`.
+    last_persisted_tab_ids: Option<tab_binding::TabIds>,
 }
 
 #[derive(Default)]
@@ -1006,6 +1012,7 @@ impl DaemonState {
             firefox_poller: None,
             backend_type: BackendType::Cdp,
             ref_map: RefMap::new(),
+            tab_refs: HashMap::new(),
             snapshot_revisions: HashMap::new(),
             error_data: None,
             last_snapshots: HashMap::new(),
@@ -1109,6 +1116,7 @@ impl DaemonState {
             confirmed_policy_actions: HashSet::new(),
             pin_tab,
             last_persisted_binding: None,
+            last_persisted_tab_ids: None,
             settings,
             store,
         }
@@ -3854,6 +3862,7 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
 /// are not part of the action, so stream broadcasts and flow recordings drop them.
 pub(crate) const ENVELOPE_KEYS: &[&str] = &[
     "plugins",
+    "targetTab",
     "settings",
     "tls",
     "pinTab",
@@ -3979,6 +3988,9 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     // `find` action must fail here, not after a browser launch and a locator
     // resolution that can mask it with "element not found".
     if let Err(err) = validate_find_subaction(action, cmd) {
+        return error_response(&id, &err);
+    }
+    if let Err(err) = validate_tab_pin(action, cmd) {
         return error_response(&id, &err);
     }
 
@@ -4397,6 +4409,18 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
+    if let Some(tab_ref) = cmd.get("targetTab").and_then(Value::as_str) {
+        if let Err((error, not_found)) = Box::pin(apply_tab_pin(state, tab_ref)).await {
+            let mut resp = error_response(&id, &error);
+            if not_found {
+                resp["code"] = json!(TAB_NOT_FOUND_CODE);
+                resp["data"] = json!({ "tab": tab_ref });
+            }
+            attach_settings_outcome(&mut resp, &settings_outcome);
+            return resp;
+        }
+    }
+
     if let Some(mgr) = state.browser.as_mut() {
         let session = &state.session_id;
         let unpinned = |target: &str| tab_binding::pinned_owner(target, session).is_none();
@@ -4719,6 +4743,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
     // re-attaches to this session's tab instead of adopting the browser's
     // most recently active one.
     let persist_error = if !skip_launch {
+        maybe_persist_tab_ids(state);
         maybe_persist_tab_binding(state)
     } else {
         None
@@ -4731,7 +4756,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
             resp
         }
         (Ok(data), None) => success_response(&id, data),
-        (Err(e), None) => error_response(&id, &super::browser::to_ai_friendly_error(&e)),
+        (Err(e), None) => error_response(
+            &id,
+            &explain_unknown_ref(state, super::browser::to_ai_friendly_error(&e)),
+        ),
     };
     attach_tab_gone_data(&mut resp, state);
     if let Some(data) = state.error_data.take() {
@@ -4844,6 +4872,148 @@ fn auto_launch_error_context(connection: &Connection, engine: Option<&str>) -> &
 }
 
 // ---------------------------------------------------------------------------
+// Per-command tab pin (`--tab`) and per-tab refs
+// ---------------------------------------------------------------------------
+
+/// Target id of the active tab, used to stash its refs before a switch.
+fn active_target_for_refs(state: &DaemonState) -> Option<String> {
+    state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.active_target_id().ok().map(str::to_string))
+}
+
+/// Error code for a `--tab` ref that names no open tab.
+const TAB_NOT_FOUND_CODE: &str = "tab_not_found";
+
+/// Rejects `--tab` on commands where it has no page to pin to, or where it
+/// could be read as naming the tab the command acts on (`tab close`, `close`).
+fn validate_tab_pin(action: &str, cmd: &Value) -> Result<(), String> {
+    let Some(tab) = cmd.get("targetTab") else {
+        return Ok(());
+    };
+    if tab.as_str().is_none_or(str::is_empty) {
+        return Err("--tab needs a tab id, label, or CDP target id".to_string());
+    }
+    if action.starts_with("tab_") || action == "window_new" || skip_launch_action(action) {
+        return Err(format!(
+            "--tab cannot be used with `{}`; it pins page commands to a tab. Tab commands take the tab ref directly (for example `tab close t2`)",
+            action.replace('_', " ")
+        ));
+    }
+    Ok(())
+}
+
+/// Runs the command on the tab named by `--tab`. The switch and the command
+/// happen in one daemon request under the state lock, so no other client can
+/// move the session in between. A ref that names no open tab fails the
+/// command; it never falls back to the active tab.
+async fn apply_tab_pin(state: &mut DaemonState, tab_ref: &str) -> Result<(), (String, bool)> {
+    let not_found = |e: String| (e, true);
+    let parsed = super::browser::TabRef::parse(tab_ref).map_err(not_found)?;
+    let (tab_id, already_active) = {
+        let mgr = state.browser.as_ref().ok_or((
+            "--tab needs a Chrome (CDP) browser session".to_string(),
+            false,
+        ))?;
+        let tab_id = mgr.resolve_tab_ref(&parsed).map_err(|e| {
+            (
+                format!("--tab {}: {}. The command was not run.", tab_ref, e),
+                true,
+            )
+        })?;
+        let active = mgr.active_tab_id() == Some(tab_id) && !mgr.bound_target_is_gone();
+        (tab_id, active)
+    };
+    if already_active {
+        return Ok(());
+    }
+    switch_session_tab(state, tab_id)
+        .await
+        .map(|_| ())
+        .map_err(|e| (format!("--tab {}: {}", tab_ref, e), false))
+}
+
+impl DaemonState {
+    /// Stash the refs of `left_target` (the tab the session just left) and
+    /// load the active tab's refs, or start it empty.
+    fn move_refs_to_active_tab(&mut self, left_target: Option<String>) {
+        const MAX_STASHED_TABS: usize = 32;
+        let entering = active_target_for_refs(self);
+        if left_target.is_some() && left_target == entering {
+            return;
+        }
+        let stashed = entering.as_ref().and_then(|t| self.tab_refs.remove(t));
+        let next = self.ref_map.for_tab(stashed);
+        let left = std::mem::replace(&mut self.ref_map, next);
+        if let Some(target) = left_target {
+            if !left.is_empty() {
+                self.tab_refs.insert(target, left);
+            }
+        }
+        if let Some(mgr) = self.browser.as_ref() {
+            self.tab_refs.retain(|target, _| mgr.has_target(target));
+        }
+        while self.tab_refs.len() > MAX_STASHED_TABS {
+            let Some(key) = self.tab_refs.keys().next().cloned() else {
+                break;
+            };
+            self.tab_refs.remove(&key);
+        }
+    }
+
+    /// Stash the active tab's refs and start empty, before the session opens
+    /// and moves to a new tab.
+    fn stash_active_refs(&mut self) {
+        let target = active_target_for_refs(self);
+        let next = self.ref_map.for_tab(None);
+        let left = std::mem::replace(&mut self.ref_map, next);
+        if let Some(target) = target.filter(|_| !left.is_empty()) {
+            self.tab_refs.insert(target, left);
+        }
+    }
+
+    /// The tab whose stashed refs contain `ref_id`, as a `t<N>` id.
+    fn tab_holding_ref(&self, ref_id: &str) -> Option<String> {
+        let mgr = self.browser.as_ref()?;
+        self.tab_refs
+            .iter()
+            .find(|(_, refs)| refs.contains(ref_id))
+            .and_then(|(target, _)| {
+                mgr.pages_list()
+                    .into_iter()
+                    .find(|p| &p.target_id == target)
+                    .map(|p| super::browser::format_tab_id(p.tab_id))
+            })
+    }
+}
+
+/// Explains an `Unknown ref` error caused by the session's active tab having
+/// changed since the snapshot, instead of leaving the agent to guess.
+fn explain_unknown_ref(state: &DaemonState, error: String) -> String {
+    let Some(ref_id) = error
+        .strip_prefix("Unknown ref: ")
+        .map(|r| r.trim().trim_start_matches('@').to_string())
+    else {
+        return error;
+    };
+    let active = state
+        .browser
+        .as_ref()
+        .and_then(|mgr| mgr.active_tab_id())
+        .map(super::browser::format_tab_id)
+        .unwrap_or_else(|| "none".to_string());
+    match state.tab_holding_ref(&ref_id) {
+        Some(owner) => format!(
+            "Stale ref @{ref_id}: it belongs to tab {owner}, but the session's active tab is now {active} (another client or command switched tabs). Re-run the command with `--tab {owner}`, or take a new snapshot."
+        ),
+        None => format!(
+            "{error}. The session's active tab is {active}; refs come from the last snapshot on that tab. Take a new snapshot, and pin commands with `--tab <id>` when other clients share this session."
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Session-to-tab binding
 // ---------------------------------------------------------------------------
 
@@ -4877,6 +5047,33 @@ fn maybe_persist_tab_binding(state: &mut DaemonState) -> Option<String> {
     }
 }
 
+/// Persist the session's tab ids and labels when they changed, so a daemon
+/// restart keeps `t<N>` ids and labels pointing at the same tabs. Best
+/// effort: a failed write is retried after the next command.
+fn maybe_persist_tab_ids(state: &mut DaemonState) {
+    let Some(ids) = state.browser.as_ref().map(|mgr| mgr.tab_ids_snapshot()) else {
+        return;
+    };
+    if ids.tabs.is_empty() || state.last_persisted_tab_ids.as_ref() == Some(&ids) {
+        return;
+    }
+    if tab_binding::save_tab_ids(&state.session_id, &ids).is_ok() {
+        state.last_persisted_tab_ids = Some(ids);
+    }
+}
+
+/// Give the tabs of a freshly attached browser the ids and labels the
+/// session's previous daemon used.
+fn restore_tab_ids_on_attach(state: &mut DaemonState) {
+    let Ok(Some(saved)) = tab_binding::load_tab_ids(&state.session_id) else {
+        return;
+    };
+    if let Some(mgr) = state.browser.as_mut() {
+        mgr.restore_tab_ids(&saved);
+    }
+    maybe_persist_tab_ids(state);
+}
+
 /// Re-apply this session's persisted tab binding after attaching to a
 /// browser over CDP, instead of keeping the default selection (the first
 /// target returned by `Target.getTargets`, i.e. the browser's most recently
@@ -4906,6 +5103,7 @@ async fn apply_tab_binding_on_attach(state: &mut DaemonState) -> Result<bool, St
     if state.browser.is_none() {
         return Ok(false);
     }
+    restore_tab_ids_on_attach(state);
     if let Some(ref mut mgr) = state.browser {
         mgr.set_pin_tab(pin);
     }
@@ -9355,7 +9553,7 @@ async fn handle_click(
             // `tab new`, so it must use the same pre-navigation setup path.
             let defer_url = defer_url_until_controls || session_setup_pending(state).await;
 
-            state.ref_map.begin_snapshot();
+            state.stash_active_refs();
             state.active_iframe_sessions.clear();
             state.active_frame_id = None;
             state.webmcp.clear_invocations();
@@ -10959,6 +11157,7 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
     let defer_url =
         defer_url_until_controls || (url.is_some() && session_setup_pending(state).await);
 
+    let left_target = active_target_for_refs(state);
     let (mut result, new_session_id) = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         let result = mgr
@@ -10967,7 +11166,7 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
         (result, mgr.active_session_id()?.to_string())
     };
 
-    state.ref_map.begin_snapshot();
+    state.move_refs_to_active_tab(left_target);
     state.active_iframe_sessions.clear();
     state.active_frame_id = None;
     state.webmcp.clear_invocations();
@@ -11008,19 +11207,26 @@ async fn handle_tab_switch(cmd: &Value, state: &mut DaemonState) -> Result<Value
         let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
         mgr.resolve_tab_ref(&tab_ref)?
     };
+    switch_session_tab(state, tab_id).await
+}
+
+/// Make `tab_id` the session's active tab: the work behind `tab <ref>` and a
+/// command pinned with `--tab`.
+async fn switch_session_tab(state: &mut DaemonState, tab_id: u32) -> Result<Value, String> {
     check_tab_unlocked(state, Some(tab_id))?;
     let dialog_session = state
         .pending_dialog
         .as_ref()
         .and_then(|d| d.session_id.clone());
+    let left_target = active_target_for_refs(state);
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         mgr.tab_switch_by_id(tab_id, dialog_session.as_deref())
             .await?
     };
-    // Clear only after the switch commits, so a failed switch does not strand
-    // the user on the old tab with dead refs and frame scope.
-    state.ref_map.begin_snapshot();
+    // Swap refs only after the switch commits, so a failed switch does not
+    // strand the user on the old tab with dead refs and frame scope.
+    state.move_refs_to_active_tab(left_target);
     state.active_iframe_sessions.clear();
     state.active_frame_id = None;
     state.webmcp.clear_invocations();
@@ -11071,14 +11277,16 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
         .pending_dialog
         .as_ref()
         .and_then(|d| d.session_id.clone());
+    let left_target = active_target_for_refs(state);
     let result = {
         let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
         mgr.tab_close_by_id(tab_id, dialog_session.as_deref())
             .await?
     };
-    // Clear only after the close commits; a rejected close (last tab, bad
-    // index) must not wipe the caller's refs and frame scope.
-    state.ref_map.begin_snapshot();
+    // Swap refs only after the close commits; a rejected close (last tab, bad
+    // index) must not wipe the caller's refs and frame scope. Closing a
+    // background tab keeps the active tab's refs.
+    state.move_refs_to_active_tab(left_target);
     state.active_iframe_sessions.clear();
     state.webmcp.clear_invocations();
     state.active_frame_id = None;
@@ -18567,6 +18775,44 @@ fn attach_tab_gone_data(resp: &mut Value, state: &DaemonState) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_validate_tab_pin_rejects_tab_and_lifecycle_commands() {
+        let pinned = |action: &str, tab: Value| json!({ "action": action, "targetTab": tab });
+        for action in ["click", "snapshot", "url", "evaluate", "navigate"] {
+            assert!(
+                validate_tab_pin(action, &pinned(action, json!("t2"))).is_ok(),
+                "{action}"
+            );
+        }
+        for action in [
+            "tab_list",
+            "tab_close",
+            "tab_switch",
+            "tab_new",
+            "close",
+            "launch",
+            "window_new",
+            "stream_status",
+            "cdp_url",
+        ] {
+            let err = validate_tab_pin(action, &pinned(action, json!("t2"))).unwrap_err();
+            assert!(err.contains("--tab cannot be used"), "{action}: {err}");
+            assert!(!err.contains('_'), "user-facing spelling: {err}");
+        }
+        assert!(validate_tab_pin("click", &pinned("click", json!(""))).is_err());
+        assert!(validate_tab_pin("tab_list", &json!({ "action": "tab_list" })).is_ok());
+    }
+
+    #[test]
+    fn test_explain_unknown_ref_without_a_known_owner_keeps_the_original_error() {
+        let state = DaemonState::new();
+        let err = explain_unknown_ref(&state, "Unknown ref: e9".to_string());
+        assert!(err.starts_with("Unknown ref: e9."), "{err}");
+        assert!(err.contains("--tab"), "{err}");
+        let other = explain_unknown_ref(&state, "Element not found".to_string());
+        assert_eq!(other, "Element not found");
+    }
     #[tokio::test]
     async fn firefox_dispatch_preserves_confirmation_until_confirmed_or_denied() {
         let mut state = DaemonState::new();

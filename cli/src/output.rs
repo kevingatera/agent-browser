@@ -3564,6 +3564,15 @@ optional sanitized data.lastUrl; batch output uses result for the recovery
 object. Recover with `tab new` or `tab list`. The pin is sticky per session;
 pass --no-pin-tab to turn it off again.
 
+The active tab is shared by every client of the session: another agent or
+the dashboard tab bar running `tab <ref>` moves it for everyone. When a
+session is shared, pin each command with the global `--tab <ref>` flag, for
+example `agent-browser --tab t3 click @e2`. Each tab keeps its own snapshot
+refs while the session is on another tab, and a ref used on the wrong tab
+fails with a stale-ref error that names the tab it belongs to. Tab ids and
+labels are saved per session by CDP target id, so they stay the same after a
+daemon restart, and an id is never reused for a different tab.
+
 Operations:
   list                       List open tabs with their ids and labels (default)
   new [url]                  Open a new tab
@@ -5113,6 +5122,12 @@ Options:
                              to another tab when the bound tab is closed. JSON includes
                              data.targetId and optional sanitized data.lastUrl. Sticky per session.
   --no-pin-tab               Disable a sticky pin previously enabled with --pin-tab
+  --tab <ref>                Run this command on tab <ref> (t<N>, label, or CDP target id)
+                             without a separate `tab` call. The switch and the command
+                             run as one daemon request, so another client (a second
+                             agent, the dashboard) cannot move the session in between.
+                             A tab that is gone fails with code=tab_not_found; there is
+                             no fallback to the active tab. Not for `tab` commands.
   --color-scheme <scheme>    Color scheme: dark, light, no-preference (or AGENT_BROWSER_COLOR_SCHEME)
   --download-path <path>     Default download directory (or AGENT_BROWSER_DOWNLOAD_PATH)
                              On an attached Firefox it applies to that browser and
@@ -5298,6 +5313,7 @@ Examples:
   agent-browser wait 2000               # Wait for slow pages to settle
   agent-browser --cdp 9222 snapshot      # Connect via CDP port
   agent-browser --cdp 9222 --pin-tab open example.com  # Pin session to its own tab
+  agent-browser --cdp 9222 --tab t3 click @e2  # Run one command on tab t3
   agent-browser --auto-connect snapshot  # Auto-discover running Chrome
   agent-browser stream enable            # Start runtime streaming on an auto-selected port
   agent-browser stream status            # Inspect runtime streaming state

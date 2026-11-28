@@ -32399,3 +32399,276 @@ async fn e2e_profiler_stop_does_not_consume_active_trace() {
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
 }
+
+// ---------------------------------------------------------------------------
+// --tab pin, per-tab refs, and tab ids across daemon restarts
+// ---------------------------------------------------------------------------
+
+const PIN_PAGE_A: &str = "data:text/html,<title>pin-a</title><button onclick=\"document.title='a clicked'\">Pin A</button>";
+const PIN_PAGE_B: &str = "data:text/html,<title>pin-b</title><button>Pin B</button>";
+
+async fn snapshot_ref_named(state: &mut DaemonState, name: &str) -> String {
+    let snapshot =
+        execute_command(&json!({ "action": "snapshot", "interactive": true }), state).await;
+    assert_success(&snapshot);
+    get_data(&snapshot)["refs"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(_, node)| node["name"] == name)
+        .unwrap_or_else(|| panic!("no ref named {name}: {snapshot}"))
+        .0
+        .clone()
+}
+
+/// Another client (the dashboard tab bar, a second agent) switching the
+/// session's tab must not redirect a pinned command, and the pinned tab's
+/// refs must still resolve. An unpinned ref from the other tab is reported as
+/// stale with the owning tab, never resolved on the wrong page.
+#[tokio::test]
+#[ignore]
+async fn e2e_tab_pin_runs_on_named_tab_after_another_client_switches() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "action": "launch", "headless": true }),
+        json!({ "action": "navigate", "url": PIN_PAGE_A }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    let button = snapshot_ref_named(&mut state, "Pin A").await;
+    // Another client opens and selects a second tab.
+    assert_success(
+        &execute_command(
+            &json!({ "action": "tab_new", "url": PIN_PAGE_B }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let unpinned = execute_command(
+        &json!({ "action": "click", "selector": format!("@{button}") }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(unpinned["success"], false, "{unpinned}");
+    let error = unpinned["error"].as_str().unwrap();
+    assert!(
+        error.contains("Stale ref") && error.contains("--tab t1"),
+        "{error}"
+    );
+
+    let pinned = execute_command(
+        &json!({ "action": "click", "selector": format!("@{button}"), "targetTab": "t1" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&pinned);
+    let title = execute_command(&json!({ "action": "title", "targetTab": "t1" }), &mut state).await;
+    assert_eq!(get_data(&title)["title"], "a clicked");
+
+    // The other client switches away again; the next pinned read still lands on t1.
+    assert_success(
+        &execute_command(
+            &json!({ "action": "tab_switch", "tabId": "t2" }),
+            &mut state,
+        )
+        .await,
+    );
+    let url = execute_command(&json!({ "action": "url", "targetTab": "t1" }), &mut state).await;
+    assert_success(&url);
+    assert!(get_data(&url)["url"].as_str().unwrap().contains("pin-a"));
+
+    let _ = execute_command(&json!({ "action": "close" }), &mut state).await;
+}
+
+/// A pin to a tab that is gone fails the command and leaves the session on its
+/// current tab: it never falls back to the active tab. Tab commands reject it.
+#[tokio::test]
+#[ignore]
+async fn e2e_tab_pin_fails_closed_for_missing_tab() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "action": "launch", "headless": true }),
+        json!({ "action": "navigate", "url": PIN_PAGE_A }),
+        json!({ "action": "tab_new", "url": PIN_PAGE_B }),
+        json!({ "action": "tab_close", "tabId": "t1" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+
+    let resp = execute_command(
+        &json!({ "action": "evaluate", "script": "document.title='touched'", "targetTab": "t1" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "{resp}");
+    assert_eq!(resp["code"], "tab_not_found");
+    assert_eq!(resp["data"]["tab"], "t1");
+    let title = execute_command(&json!({ "action": "title" }), &mut state).await;
+    assert_eq!(get_data(&title)["title"], "pin-b");
+
+    let resp = execute_command(
+        &json!({ "action": "tab_list", "targetTab": "t2" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(resp["error"]
+        .as_str()
+        .unwrap()
+        .contains("--tab cannot be used"));
+
+    let _ = execute_command(&json!({ "action": "close" }), &mut state).await;
+}
+
+/// A human bringing another tab to the front in the browser does not move the
+/// session's selected tab.
+#[tokio::test]
+#[ignore]
+async fn e2e_browser_focus_change_keeps_selected_tab() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "action": "launch", "headless": true }),
+        json!({ "action": "navigate", "url": PIN_PAGE_A }),
+        json!({ "action": "tab_new", "url": PIN_PAGE_B }),
+        json!({ "action": "tab_switch", "tabId": "t1" }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    let other_target = {
+        let mgr = state.browser.as_ref().unwrap();
+        mgr.target_id_for_tab(2).unwrap().to_string()
+    };
+    state
+        .browser
+        .as_ref()
+        .unwrap()
+        .client
+        .send_command(
+            "Target.activateTarget",
+            Some(json!({ "targetId": other_target })),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let title = execute_command(&json!({ "action": "title" }), &mut state).await;
+    assert_eq!(get_data(&title)["title"], "pin-a");
+
+    let _ = execute_command(&json!({ "action": "close" }), &mut state).await;
+}
+
+/// A restarted daemon attaching over CDP gives known tabs their old ids and
+/// labels, and never reuses an old id for a different tab.
+#[tokio::test]
+#[ignore]
+async fn e2e_attach_restores_tab_ids_and_labels_after_daemon_restart() {
+    let guard = EnvGuard::new(&[
+        "AGENT_BROWSER_SOCKET_DIR",
+        "AGENT_BROWSER_SESSION",
+        "AGENT_BROWSER_AUTO_CONNECT",
+    ]);
+    guard.remove("AGENT_BROWSER_AUTO_CONNECT");
+    let socket_dir = std::env::temp_dir().join(format!(
+        "agent-browser-e2e-tab-ids-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    guard.set("AGENT_BROWSER_SOCKET_DIR", socket_dir.to_str().unwrap());
+    guard.set("AGENT_BROWSER_SESSION", "e2e-tab-ids");
+
+    let debug_port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let chrome = find_chrome().expect("chrome should be installed for e2e tests");
+    let mut external_chrome = std::process::Command::new(&chrome)
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            &format!("--remote-debugging-port={debug_port}"),
+        ])
+        .arg(format!(
+            "--user-data-dir={}",
+            socket_dir.join("profile").display()
+        ))
+        .arg("about:blank")
+        .spawn()
+        .expect("external chrome should spawn");
+    let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(15);
+    while discover_cdp_url("127.0.0.1", debug_port, None)
+        .await
+        .is_err()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "debug endpoint never came up"
+        );
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    }
+    let attach = json!({ "action": "launch", "cdpUrl": format!("http://127.0.0.1:{debug_port}") });
+
+    let (docs_target, closed_id) = {
+        let mut state = DaemonState::new();
+        assert_success(&execute_command(&attach, &mut state).await);
+        for command in [
+            json!({ "action": "tab_new", "url": PIN_PAGE_A }),
+            json!({ "action": "tab_new", "url": PIN_PAGE_B, "label": "docs" }),
+            json!({ "action": "tab_new", "url": "about:blank" }),
+        ] {
+            assert_success(&execute_command(&command, &mut state).await);
+        }
+        let list = execute_command(&json!({ "action": "tab_list" }), &mut state).await;
+        let tabs = get_data(&list)["tabs"].as_array().unwrap().clone();
+        let docs = tabs.iter().find(|t| t["label"] == "docs").unwrap();
+        let last = tabs.last().unwrap()["tabId"].as_str().unwrap().to_string();
+        assert_success(
+            &execute_command(&json!({ "action": "tab_close", "tabId": last }), &mut state).await,
+        );
+        let docs = (
+            docs["targetId"].as_str().unwrap().to_string(),
+            docs["tabId"].as_str().unwrap().to_string(),
+        );
+        // Simulate a daemon restart: drop the state without closing the
+        // external browser's tabs.
+        state.browser = None;
+        (docs, last)
+    };
+
+    let mut state = DaemonState::new();
+    assert_success(&execute_command(&attach, &mut state).await);
+    let list = execute_command(&json!({ "action": "tab_list" }), &mut state).await;
+    let tabs = get_data(&list)["tabs"].as_array().unwrap().clone();
+    let docs = tabs
+        .iter()
+        .find(|t| t["targetId"] == docs_target.0.as_str())
+        .expect("docs tab should still be listed");
+    assert_eq!(docs["tabId"], docs_target.1.as_str());
+    assert_eq!(docs["label"], "docs");
+    let pinned = execute_command(
+        &json!({ "action": "title", "targetTab": "docs" }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(get_data(&pinned)["title"], "pin-b");
+    // The closed tab's id is not handed to a new tab.
+    let created = execute_command(&json!({ "action": "tab_new" }), &mut state).await;
+    assert_success(&created);
+    assert_ne!(get_data(&created)["tabId"], closed_id.as_str());
+    let reused = execute_command(
+        &json!({ "action": "url", "targetTab": closed_id }),
+        &mut state,
+    )
+    .await;
+    assert_eq!(reused["code"], "tab_not_found", "{reused}");
+
+    state.browser = None;
+    let _ = external_chrome.kill();
+    let _ = external_chrome.wait();
+    let _ = std::fs::remove_dir_all(&socket_dir);
+}

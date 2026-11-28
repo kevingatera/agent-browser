@@ -2819,6 +2819,7 @@ const MCP_EXTRA_ARGS_GLOBALS: &[&str] = &[
     "--offline",
     "--quick",
     "--session",
+    "--tab",
     "--namespace",
     "--idle-timeout",
     "--restore",
@@ -8468,6 +8469,20 @@ mod flag_shaped_values {
                 assert!(parsed["modifiers"].as_i64().unwrap() > 0, "{modifiers}");
             }
         }
+    }
+
+    #[test]
+    fn extra_args_tab_pin_reaches_the_daemon_command() {
+        let arguments = json!({ "extraArgs": ["--tab", "t2"] });
+        let args =
+            cli_tool_args(&arguments, vec!["get".to_string(), "url".to_string()], None).unwrap();
+        let flags = crate::flags::parse_flags(&args);
+        assert_eq!(flags.tab.as_deref(), Some("t2"));
+        let mut command =
+            crate::commands::parse_command(&crate::flags::clean_args(&args), &flags).unwrap();
+        crate::attach_input_mode(&mut command, &flags);
+        assert_eq!(command["targetTab"], "t2");
+        assert_eq!(command["action"], "url");
     }
 
     #[test]

@@ -84,6 +84,8 @@ agent-browser --session agent2 --cdp 9222 --pin-tab open https://site-b.com
 
 With `--pin-tab`, a session whose bound tab was closed gets a `tab_gone` error instead of silently acting on another session's tab; run `tab new <url>` or pick a tab from `tab list` to recover. JSON output includes <code>"code": "tab_gone"</code>, <code>data.targetId</code>, and optional sanitized <code>data.lastUrl</code>. Batch output uses <code>result</code> for the same recovery object. The flag is sticky per session; pass `--no-pin-tab` to turn it off again. See [CDP Mode](/cdp-mode) for details.
 
+The active tab belongs to the session, not to one client. When a second agent or the dashboard tab bar runs `tab <ref>` on the same session, the next unpinned command runs on that tab. Pin each command with the global `--tab <ref>` flag instead, for example `agent-browser --cdp 9222 --tab t3 click @e2`. The switch and the command run as one daemon request, so nothing can move the session in between, and a tab that is gone fails with `code: "tab_not_found"` instead of falling back to the active tab. `--tab` takes a `t<N>` id, a label, or a CDP target id, and is rejected on `tab` commands. Each tab keeps its own snapshot refs while the session is on another tab, so `--tab t3 click @e2` works after someone else switched away, and a ref used on the wrong tab fails with a stale-ref error that names its tab.
+
 Another session cannot take a pinned tab with `tab <ref>` while the pinning session is running (`tab_locked`), and an explicit `close` releases the pin.
 
 ## Chrome profile reuse

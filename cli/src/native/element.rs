@@ -174,6 +174,24 @@ impl RefMap {
         self.map.clear();
     }
 
+    /// The map to use after the session moves to another tab: `stashed` (that
+    /// tab's refs from before it was left) or an empty map. The ref counter
+    /// never goes backwards, so a ref id names one element in one tab and a
+    /// ref from another tab is reported as unknown instead of resolving.
+    pub fn for_tab(&self, stashed: Option<RefMap>) -> RefMap {
+        let mut next = stashed.unwrap_or_else(|| self.for_snapshot());
+        next.next_ref = next.next_ref.max(self.next_ref);
+        next
+    }
+
+    pub fn contains(&self, ref_id: &str) -> bool {
+        self.map.contains_key(ref_id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     /// Starts a replacement map with the same durable identities and ref counter.
     pub fn for_snapshot(&self) -> Self {
         Self {
@@ -2184,6 +2202,26 @@ mod tests {
         assert!(map.get("e1").is_some());
         assert_eq!(map.get("e1").unwrap().role, "button");
         assert!(map.get("e2").is_none());
+    }
+
+    #[test]
+    fn test_for_tab_restores_stashed_refs_and_keeps_counter_monotonic() {
+        let mut tab_a = RefMap::new();
+        tab_a.add("e1".to_string(), Some(10), "button", "A", None);
+        tab_a.set_next_ref_num(2);
+
+        // Leaving tab A for a fresh tab B: empty map, counter carried over.
+        let mut tab_b = tab_a.for_tab(None);
+        assert!(tab_b.is_empty());
+        assert_eq!(tab_b.next_ref_num(), 2);
+        tab_b.add("e2".to_string(), Some(20), "button", "B", None);
+        tab_b.set_next_ref_num(3);
+
+        // Back to tab A: its refs return, and new refs never reuse e2.
+        let back = tab_b.for_tab(Some(tab_a));
+        assert!(back.contains("e1"));
+        assert!(!back.contains("e2"));
+        assert_eq!(back.next_ref_num(), 3);
     }
 
     #[test]

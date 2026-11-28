@@ -78,6 +78,11 @@ fn attach_input_mode(cmd: &mut serde_json::Value, flags: &Flags) {
     if flags.cli_input_mode {
         cmd["defaultInputMode"] = json!(flags.input_mode);
     }
+    // `--tab` pins every command of this invocation, batch items included,
+    // so each one re-checks its tab inside the daemon.
+    if let Some(tab) = flags.tab.as_ref() {
+        cmd["targetTab"] = json!(tab);
+    }
 }
 
 fn attach_plugins_to_command(cmd: &mut serde_json::Value, plugins: &[plugins::PluginConfig]) {
@@ -2363,6 +2368,25 @@ mod tests {
             error.starts_with("AGENT_BROWSER_ALLOWED_DOMAINS: "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn tab_pin_rides_every_command_including_batch_items() {
+        let args: Vec<String> = ["--tab", "docs", "click", "@e3"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let flags = crate::flags::parse_flags(&args);
+        let mut command =
+            crate::commands::parse_command(&crate::flags::clean_args(&args), &flags).unwrap();
+        super::attach_input_mode(&mut command, &flags);
+        assert_eq!(command["targetTab"], "docs");
+        assert_eq!(command["selector"], "@e3");
+
+        let unpinned = crate::flags::parse_flags(&args[2..]);
+        let mut command = crate::commands::parse_command(&args[2..], &unpinned).unwrap();
+        super::attach_input_mode(&mut command, &unpinned);
+        assert!(command.get("targetTab").is_none());
     }
 
     #[test]
