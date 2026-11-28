@@ -32478,6 +32478,54 @@ async fn e2e_tab_pin_runs_on_named_tab_after_another_client_switches() {
     assert_success(&url);
     assert!(get_data(&url)["url"].as_str().unwrap().contains("pin-a"));
 
+    // Pinned commands never moved the session: the other client's tab is
+    // still active and still bound, so its view and input stay put.
+    let title = execute_command(&json!({ "action": "title" }), &mut state).await;
+    assert_eq!(get_data(&title)["title"], "pin-b");
+    let bound = state
+        .browser
+        .as_ref()
+        .unwrap()
+        .bound_target_id()
+        .map(str::to_string);
+    let t2 = state
+        .browser
+        .as_ref()
+        .unwrap()
+        .target_id_for_tab(2)
+        .map(str::to_string);
+    assert_eq!(bound, t2);
+
+    let _ = execute_command(&json!({ "action": "close" }), &mut state).await;
+}
+
+/// A tab's `frame` selection survives other tabs being used in between, so a
+/// pinned command acts inside the frame the agent selected on that tab.
+#[tokio::test]
+#[ignore]
+async fn e2e_tab_pin_keeps_each_tabs_frame_scope() {
+    let mut state = DaemonState::new();
+    for command in [
+        json!({ "action": "launch", "headless": true }),
+        json!({ "action": "navigate", "url": "data:text/html,<title>framed</title><iframe id='child' srcdoc='<button id=frame-clicked onclick=parent.document.title=this.id>Inner</button>'></iframe>" }),
+        json!({ "action": "frame", "selector": "#child" }),
+        json!({ "action": "tab_new", "url": PIN_PAGE_B }),
+    ] {
+        assert_success(&execute_command(&command, &mut state).await);
+    }
+    assert!(state.active_frame_id.is_none(), "t2 has no frame selected");
+
+    let click = execute_command(
+        &json!({ "action": "click", "selector": "button", "targetTab": "t1" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&click);
+    let title = execute_command(&json!({ "action": "title", "targetTab": "t1" }), &mut state).await;
+    assert_eq!(get_data(&title)["title"], "frame-clicked");
+    // Back on t2, which still has no frame selected.
+    assert!(state.active_frame_id.is_none());
+
     let _ = execute_command(&json!({ "action": "close" }), &mut state).await;
 }
 

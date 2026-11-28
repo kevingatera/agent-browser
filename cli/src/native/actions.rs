@@ -712,10 +712,11 @@ pub struct DaemonState {
     pub firefox_poller: Option<bidi::stream::Poller>,
     pub backend_type: BackendType,
     pub ref_map: RefMap,
-    /// Refs of tabs the session moved away from, keyed by CDP target id, so a
+    /// Refs and frame scope of tabs the session moved away from, keyed by target id, so a
     /// tab switch (by this agent, `--tab`, or another client such as the
     /// dashboard) does not destroy them. Restored when the tab is active again.
-    tab_refs: HashMap<String, RefMap>,
+    tab_scopes: HashMap<String, TabScope>,
+    tab_scope_seq: u64,
     /// Last delta snapshot per page session. Bounded to the currently tracked tabs.
     snapshot_revisions: HashMap<String, SnapshotRevision>,
     /// Structured `data` for the failure of the command being run.
@@ -1012,7 +1013,8 @@ impl DaemonState {
             firefox_poller: None,
             backend_type: BackendType::Cdp,
             ref_map: RefMap::new(),
-            tab_refs: HashMap::new(),
+            tab_scopes: HashMap::new(),
+            tab_scope_seq: 0,
             snapshot_revisions: HashMap::new(),
             error_data: None,
             last_snapshots: HashMap::new(),
@@ -3862,7 +3864,6 @@ pub(crate) fn dialog_block_error(action: &str, cmd: &Value, state: &DaemonState)
 /// are not part of the action, so stream broadcasts and flow recordings drop them.
 pub(crate) const ENVELOPE_KEYS: &[&str] = &[
     "plugins",
-    "targetTab",
     "settings",
     "tls",
     "pinTab",
@@ -4409,18 +4410,6 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
-    if let Some(tab_ref) = cmd.get("targetTab").and_then(Value::as_str) {
-        if let Err((error, not_found)) = Box::pin(apply_tab_pin(state, tab_ref)).await {
-            let mut resp = error_response(&id, &error);
-            if not_found {
-                resp["code"] = json!(TAB_NOT_FOUND_CODE);
-                resp["data"] = json!({ "tab": tab_ref });
-            }
-            attach_settings_outcome(&mut resp, &settings_outcome);
-            return resp;
-        }
-    }
-
     if let Some(mgr) = state.browser.as_mut() {
         let session = &state.session_id;
         let unpinned = |target: &str| tab_binding::pinned_owner(target, session).is_none();
@@ -4448,8 +4437,34 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         return resp;
     }
 
+    // `--tab`: after every gate that could refuse the command, so a refused
+    // command never visits the tab.
+    let mut tab_visit = None;
+    if let Some(tab_ref) = cmd.get("targetTab").and_then(Value::as_str) {
+        match Box::pin(apply_tab_pin(state, tab_ref)).await {
+            Ok(visit) => tab_visit = visit,
+            Err((error, not_found)) => {
+                let mut resp = error_response(&id, &error);
+                if not_found {
+                    resp["code"] = json!(TAB_NOT_FOUND_CODE);
+                    resp["data"] = json!({ "tab": tab_ref });
+                }
+                attach_settings_outcome(&mut resp, &settings_outcome);
+                return resp;
+            }
+        }
+        if let Some(mgr) = state.browser.as_mut() {
+            let session = &state.session_id;
+            let unpinned = |target: &str| tab_binding::pinned_owner(target, session).is_none();
+            mgr.thaw_active_tab(unpinned).await;
+        }
+    }
+
     if !firefox_routed {
         if let Some(error) = dialog_block_error(action, cmd, state) {
+            if let Some(visit) = tab_visit.take() {
+                end_tab_visit(state, visit).await;
+            }
             let mut resp = error_response(&id, &error);
             attach_settings_outcome(&mut resp, &settings_outcome);
             return resp;
@@ -4739,6 +4754,13 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
+    // A `--tab` command leaves the session on the tab it was on. Errors
+    // still describe the tab the command ran on.
+    let ran_on = state.browser.as_ref().and_then(|mgr| mgr.active_tab_id());
+    if let Some(visit) = tab_visit.take() {
+        end_tab_visit(state, visit).await;
+    }
+
     // Persist the session-to-tab binding (write-on-change) so a fresh daemon
     // re-attaches to this session's tab instead of adopting the browser's
     // most recently active one.
@@ -4758,7 +4780,7 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         (Ok(data), None) => success_response(&id, data),
         (Err(e), None) => error_response(
             &id,
-            &explain_unknown_ref(state, super::browser::to_ai_friendly_error(&e)),
+            &explain_unknown_ref(state, super::browser::to_ai_friendly_error(&e), ran_on),
         ),
     };
     attach_tab_gone_data(&mut resp, state);
@@ -4904,14 +4926,28 @@ fn validate_tab_pin(action: &str, cmd: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs the command on the tab named by `--tab`. The switch and the command
-/// happen in one daemon request under the state lock, so no other client can
-/// move the session in between. A ref that names no open tab fails the
-/// command; it never falls back to the active tab.
-async fn apply_tab_pin(state: &mut DaemonState, tab_ref: &str) -> Result<(), (String, bool)> {
+/// A tab `--tab` made active for one command, to be left again afterwards.
+struct TabVisit {
+    /// The tab the session was on before, returned to after the command.
+    return_to: u32,
+    /// Target id of the visited tab.
+    visited: String,
+}
+
+/// Runs the command on the tab named by `--tab` without moving the session:
+/// the tab becomes active for this one request only. The session's binding,
+/// the browser's front tab, and the stream (what a person watching the
+/// dashboard sees and types into) stay where they were, and
+/// [`end_tab_visit`] returns to the previous tab afterwards. Everything runs
+/// under the state lock, so no other client can act in between. A ref that
+/// names no open tab fails the command; it never falls back to the active tab.
+async fn apply_tab_pin(
+    state: &mut DaemonState,
+    tab_ref: &str,
+) -> Result<Option<TabVisit>, (String, bool)> {
     let not_found = |e: String| (e, true);
     let parsed = super::browser::TabRef::parse(tab_ref).map_err(not_found)?;
-    let (tab_id, already_active) = {
+    let (tab_id, already_active, bound_gone, current) = {
         let mgr = state.browser.as_ref().ok_or((
             "--tab needs a Chrome (CDP) browser session".to_string(),
             false,
@@ -4922,63 +4958,142 @@ async fn apply_tab_pin(state: &mut DaemonState, tab_ref: &str) -> Result<(), (St
                 true,
             )
         })?;
-        let active = mgr.active_tab_id() == Some(tab_id) && !mgr.bound_target_is_gone();
-        (tab_id, active)
+        let gone = mgr.bound_target_is_gone();
+        let active = mgr.active_tab_id() == Some(tab_id) && !gone;
+        (tab_id, active, gone, mgr.active_tab_id())
     };
     if already_active {
-        return Ok(());
+        return Ok(None);
     }
-    switch_session_tab(state, tab_id)
-        .await
-        .map(|_| ())
-        .map_err(|e| (format!("--tab {}: {}", tab_ref, e), false))
+    let failed = |e: String| (format!("--tab {}: {}", tab_ref, e), false);
+    // A pinned session whose bound tab is gone has nothing to return to:
+    // `--tab` re-binds it, like `tab <ref>`.
+    let Some(return_to) = current.filter(|_| !bound_gone) else {
+        return switch_session_tab(state, tab_id)
+            .await
+            .map(|_| None)
+            .map_err(failed);
+    };
+    check_tab_unlocked(state, Some(tab_id)).map_err(failed)?;
+    let dialog_session = state
+        .pending_dialog
+        .as_ref()
+        .and_then(|d| d.session_id.clone());
+    let left_target = active_target_for_refs(state);
+    {
+        let mgr = state
+            .browser
+            .as_mut()
+            .ok_or(("Browser not launched".to_string(), false))?;
+        mgr.visit_tab(tab_id, dialog_session.as_deref())
+            .await
+            .map_err(failed)?;
+    }
+    state.move_refs_to_active_tab(left_target);
+    state.active_iframe_sessions.clear();
+    let visit = TabVisit {
+        return_to,
+        visited: active_target_for_refs(state).unwrap_or_default(),
+    };
+    let has_proxy_creds = state.proxy_credentials.read().await.is_some();
+    if let Err(e) = install_network_controls_or_close(state, has_proxy_creds).await {
+        end_tab_visit(state, visit).await;
+        return Err(failed(e));
+    }
+    state.refresh_active_iframe_sessions().await;
+    super::element::set_active_frame(state.active_frame_id.as_deref());
+    Ok(Some(visit))
+}
+
+/// Return to the tab the session was on before a `--tab` command. Skipped
+/// when the command itself moved the session (for example `click --new-tab`)
+/// or the previous tab is gone.
+async fn end_tab_visit(state: &mut DaemonState, visit: TabVisit) {
+    if active_target_for_refs(state).as_deref() != Some(visit.visited.as_str()) {
+        return;
+    }
+    let returned = state
+        .browser
+        .as_mut()
+        .is_some_and(|mgr| mgr.return_to_tab(visit.return_to));
+    if returned {
+        state.move_refs_to_active_tab(Some(visit.visited));
+        state.active_iframe_sessions.clear();
+        state.refresh_active_iframe_sessions().await;
+    }
+}
+
+/// Refs and frame scope of a tab the session is not on.
+struct TabScope {
+    refs: RefMap,
+    frame: Option<String>,
+    /// Stash order, so the oldest tab is evicted first.
+    seq: u64,
 }
 
 impl DaemonState {
-    /// Stash the refs of `left_target` (the tab the session just left) and
-    /// load the active tab's refs, or start it empty.
+    /// Stash the refs and frame scope of `left_target` (the tab the session
+    /// just left) and load the active tab's, or start it empty.
     fn move_refs_to_active_tab(&mut self, left_target: Option<String>) {
-        const MAX_STASHED_TABS: usize = 32;
         let entering = active_target_for_refs(self);
         if left_target.is_some() && left_target == entering {
             return;
         }
-        let stashed = entering.as_ref().and_then(|t| self.tab_refs.remove(t));
-        let next = self.ref_map.for_tab(stashed);
+        let stashed = entering.as_ref().and_then(|t| self.tab_scopes.remove(t));
+        let (refs, frame) = match stashed {
+            Some(scope) => (Some(scope.refs), scope.frame),
+            None => (None, None),
+        };
+        let next = self.ref_map.for_tab(refs);
         let left = std::mem::replace(&mut self.ref_map, next);
+        let left_frame = std::mem::replace(&mut self.active_frame_id, frame);
         if let Some(target) = left_target {
-            if !left.is_empty() {
-                self.tab_refs.insert(target, left);
-            }
-        }
-        if let Some(mgr) = self.browser.as_ref() {
-            self.tab_refs.retain(|target, _| mgr.has_target(target));
-        }
-        while self.tab_refs.len() > MAX_STASHED_TABS {
-            let Some(key) = self.tab_refs.keys().next().cloned() else {
-                break;
-            };
-            self.tab_refs.remove(&key);
+            self.stash_scope(target, left, left_frame);
         }
     }
 
-    /// Stash the active tab's refs and start empty, before the session opens
-    /// and moves to a new tab.
+    /// Stash the active tab's refs and frame scope and start empty, before the
+    /// session opens and moves to a new tab.
     fn stash_active_refs(&mut self) {
         let target = active_target_for_refs(self);
         let next = self.ref_map.for_tab(None);
         let left = std::mem::replace(&mut self.ref_map, next);
-        if let Some(target) = target.filter(|_| !left.is_empty()) {
-            self.tab_refs.insert(target, left);
+        let left_frame = self.active_frame_id.take();
+        if let Some(target) = target {
+            self.stash_scope(target, left, left_frame);
+        }
+    }
+
+    fn stash_scope(&mut self, target: String, refs: RefMap, frame: Option<String>) {
+        const MAX_STASHED_TABS: usize = 32;
+        if !refs.is_empty() || frame.is_some() {
+            self.tab_scope_seq += 1;
+            let seq = self.tab_scope_seq;
+            self.tab_scopes
+                .insert(target, TabScope { refs, frame, seq });
+        }
+        if let Some(mgr) = self.browser.as_ref() {
+            self.tab_scopes.retain(|target, _| mgr.has_target(target));
+        }
+        while self.tab_scopes.len() > MAX_STASHED_TABS {
+            let Some(oldest) = self
+                .tab_scopes
+                .iter()
+                .min_by_key(|(_, scope)| scope.seq)
+                .map(|(target, _)| target.clone())
+            else {
+                break;
+            };
+            self.tab_scopes.remove(&oldest);
         }
     }
 
     /// The tab whose stashed refs contain `ref_id`, as a `t<N>` id.
     fn tab_holding_ref(&self, ref_id: &str) -> Option<String> {
         let mgr = self.browser.as_ref()?;
-        self.tab_refs
+        self.tab_scopes
             .iter()
-            .find(|(_, refs)| refs.contains(ref_id))
+            .find(|(_, scope)| scope.refs.contains(ref_id))
             .and_then(|(target, _)| {
                 mgr.pages_list()
                     .into_iter()
@@ -4990,25 +5105,23 @@ impl DaemonState {
 
 /// Explains an `Unknown ref` error caused by the session's active tab having
 /// changed since the snapshot, instead of leaving the agent to guess.
-fn explain_unknown_ref(state: &DaemonState, error: String) -> String {
+fn explain_unknown_ref(state: &DaemonState, error: String, ran_on: Option<u32>) -> String {
     let Some(ref_id) = error
         .strip_prefix("Unknown ref: ")
         .map(|r| r.trim().trim_start_matches('@').to_string())
     else {
         return error;
     };
-    let active = state
-        .browser
-        .as_ref()
-        .and_then(|mgr| mgr.active_tab_id())
+    let active = ran_on
+        .or_else(|| state.browser.as_ref().and_then(|mgr| mgr.active_tab_id()))
         .map(super::browser::format_tab_id)
         .unwrap_or_else(|| "none".to_string());
     match state.tab_holding_ref(&ref_id) {
         Some(owner) => format!(
-            "Stale ref @{ref_id}: it belongs to tab {owner}, but the session's active tab is now {active} (another client or command switched tabs). Re-run the command with `--tab {owner}`, or take a new snapshot."
+            "Stale ref @{ref_id}: it belongs to tab {owner}, but this command ran on tab {active} (the session's active tab moved, or `--tab` named another tab). Re-run the command with `--tab {owner}`, or take a new snapshot."
         ),
         None => format!(
-            "{error}. The session's active tab is {active}; refs come from the last snapshot on that tab. Take a new snapshot, and pin commands with `--tab <id>` when other clients share this session."
+            "{error}. This command ran on tab {active}; refs come from the last snapshot on that tab. Take a new snapshot, and pin commands with `--tab <id>` when other clients share this session."
         ),
     }
 }
@@ -11168,7 +11281,6 @@ async fn handle_tab_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, S
 
     state.move_refs_to_active_tab(left_target);
     state.active_iframe_sessions.clear();
-    state.active_frame_id = None;
     state.webmcp.clear_invocations();
 
     apply_session_setup(state, &new_session_id).await?;
@@ -11228,7 +11340,6 @@ async fn switch_session_tab(state: &mut DaemonState, tab_id: u32) -> Result<Valu
     // strand the user on the old tab with dead refs and frame scope.
     state.move_refs_to_active_tab(left_target);
     state.active_iframe_sessions.clear();
-    state.active_frame_id = None;
     state.webmcp.clear_invocations();
 
     let has_proxy_creds = state.proxy_credentials.read().await.is_some();
@@ -11289,7 +11400,6 @@ async fn handle_tab_close(cmd: &Value, state: &mut DaemonState) -> Result<Value,
     state.move_refs_to_active_tab(left_target);
     state.active_iframe_sessions.clear();
     state.webmcp.clear_invocations();
-    state.active_frame_id = None;
     state.refresh_active_iframe_sessions().await;
     Ok(result)
 }
@@ -18807,10 +18917,10 @@ mod tests {
     #[test]
     fn test_explain_unknown_ref_without_a_known_owner_keeps_the_original_error() {
         let state = DaemonState::new();
-        let err = explain_unknown_ref(&state, "Unknown ref: e9".to_string());
+        let err = explain_unknown_ref(&state, "Unknown ref: e9".to_string(), None);
         assert!(err.starts_with("Unknown ref: e9."), "{err}");
         assert!(err.contains("--tab"), "{err}");
-        let other = explain_unknown_ref(&state, "Element not found".to_string());
+        let other = explain_unknown_ref(&state, "Element not found".to_string(), None);
         assert_eq!(other, "Element not found");
     }
     #[tokio::test]

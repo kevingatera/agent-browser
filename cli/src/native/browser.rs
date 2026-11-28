@@ -3075,6 +3075,40 @@ impl BrowserManager {
         self.tab_close(index, dialog_session).await
     }
 
+    /// Make a tab the active page for one command without re-binding the
+    /// session or bringing the tab to the front (`--tab`). Revives a
+    /// discarded tab and enables its domains first, like `tab_switch`.
+    pub async fn visit_tab(
+        &mut self,
+        tab_id: u32,
+        dialog_session: Option<&str>,
+    ) -> Result<(), String> {
+        let index = self
+            .pages
+            .iter()
+            .position(|p| p.tab_id == tab_id)
+            .ok_or_else(|| format!("Tab {} not found", format_tab_id(tab_id)))?;
+        let session_id = self.pages[index].session_id.clone();
+        let target_id = self.pages[index].target_id.clone();
+        self.ensure_renderer_alive(&session_id, &target_id, dialog_session)
+            .await?;
+        self.enable_domains(&session_id).await?;
+        self.active_page_index = index;
+        Ok(())
+    }
+
+    /// Make `tab_id` active again after a [`Self::visit_tab`]. Returns false
+    /// when that tab is gone.
+    pub fn return_to_tab(&mut self, tab_id: u32) -> bool {
+        match self.pages.iter().position(|p| p.tab_id == tab_id) {
+            Some(index) => {
+                self.active_page_index = index;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn assign_tab_id(&mut self) -> u32 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;

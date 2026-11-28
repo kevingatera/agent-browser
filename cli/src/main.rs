@@ -2199,6 +2199,19 @@ fn run_batch(
             }
         };
         attach_input_mode(&mut parsed, flags);
+        // An outer `--tab` pins the page commands of a batch; tab and
+        // lifecycle items keep their own meaning instead of failing.
+        if parsed
+            .get("action")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| {
+                a.starts_with("tab_") || matches!(a, "window_new" | "close" | "launch")
+            })
+        {
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.remove("targetTab");
+            }
+        }
         if parsed.get("action").and_then(|v| v.as_str()) == Some("close") {
             tls::clear_session(&flags.session);
         } else {
