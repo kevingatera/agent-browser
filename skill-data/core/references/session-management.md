@@ -75,11 +75,17 @@ Every session remembers which tab it is bound to (by CDP target id, persisted in
 - Tabs opened by other sessions or the user never steal the pinned session's active tab
 - Another session cannot take a pinned tab with `tab <ref>` while the pinning session is running; the switch fails with `tab_locked` naming the owner
 
+In a Chrome someone else is using, a new agent tab takes the front of the window and hides the tab the person was on. Set `AGENT_BROWSER_BACKGROUND_TABS=1` so that tabs the session opens in a browser it attached to (`open` on a pinned attach, `tab new`) open in a new background window instead, and the person's tab stays visible. The daemon reads it when it starts, and a browser agent-browser launched itself ignores it. Clicks, hovers, and other pointer commands on a hidden tab turn on focus emulation for that one command, since Chrome otherwise holds each mouse move for up to 5 seconds.
+
 The flag is sticky per session: pass it once at session creation and later commands keep the strict semantics. Daemon restarts keep the pin; an explicit `close` releases it so other sessions can take the tab, and the next `--pin-tab` command pins again. Pass `--no-pin-tab` to explicitly turn the pin off again. Use each tab's `targetId` from `tab list --json` when one session needs to reference another session's tab; target ids stay stable across daemon restarts.
 
 The structured `lastUrl` is limited to sanitized HTTP(S) URLs and `about:blank`. Credentials, query strings, and fragments are removed from HTTP(S) URLs. Opaque URLs such as `data:` are omitted. In batch JSON, the recovery object appears under `result` instead of `data`.
 
 When re-running a shared-tab script such as the repro from #1530, add `--pin-tab` to the first command for every session. Without it, `open` intentionally preserves the legacy behavior and navigates the shared active tab, so the original script still collides. The same rule applies when sessions attach with `--auto-connect` instead of `--cdp`.
+
+### One session, several clients
+
+The active tab belongs to the session, not to one client. When a second agent or the dashboard tab bar runs `tab <ref>` on the same session, the next unpinned command runs on that tab. Pin a command with the global `--tab <ref>` flag instead, for example `agent-browser --cdp 9222 --tab t3 click @e2`. The command runs on that tab and the session stays where it was: its bound tab, the browser's front tab, and what the dashboard shows and sends input to do not change, and no other command runs in between. A tab that is gone fails with `code: "tab_not_found"` instead of falling back to the active tab. `--tab` takes a `t<N>` id, a label, or a CDP target id, and is rejected on `tab` commands. Each tab keeps its own snapshot refs and `frame` selection while the session works on other tabs, and a ref used on the wrong tab fails with a stale-ref error that names its tab. To keep agents apart entirely, give each agent its own session with `--pin-tab` instead of sharing one.
 
 ## Changing settings on a running session
 

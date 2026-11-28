@@ -238,6 +238,7 @@ async fn create_scratch_target(client: &CdpClient) -> Result<CreateTargetResult,
                 url: "about:blank".to_string(),
                 background,
                 hidden,
+                new_window: None,
             }
         });
     for params in [&hidden, &background_only] {

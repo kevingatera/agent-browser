@@ -33,6 +33,9 @@ pub enum SessionFile {
     Extensions,
     /// Tab binding. Survives daemon restarts on purpose (see `tab_binding`).
     Target,
+    /// `t<N>` ids and labels by CDP target id, so they stay the same across
+    /// daemon restarts (see `tab_binding::TabIds`).
+    Tabs,
     /// Security settings (allowed domains, action policy, confirm actions).
     /// Survives daemon restarts until `close` (see `session_settings::store`).
     Settings,
@@ -57,6 +60,7 @@ impl SessionFile {
         SessionFile::Provider,
         SessionFile::Extensions,
         SessionFile::Target,
+        SessionFile::Tabs,
         SessionFile::Settings,
         SessionFile::Log,
         SessionFile::Lock,
@@ -74,6 +78,7 @@ impl SessionFile {
             SessionFile::Provider => "provider",
             SessionFile::Extensions => "extensions",
             SessionFile::Target => "target",
+            SessionFile::Tabs => "tabs",
             SessionFile::Settings => "settings",
             SessionFile::Log => "log",
             SessionFile::Lock => "lock",
@@ -92,9 +97,11 @@ impl SessionFile {
             | SessionFile::Engine
             | SessionFile::Provider
             | SessionFile::Extensions => true,
-            SessionFile::Target | SessionFile::Settings | SessionFile::Log | SessionFile::Lock => {
-                false
-            }
+            SessionFile::Target
+            | SessionFile::Tabs
+            | SessionFile::Settings
+            | SessionFile::Log
+            | SessionFile::Lock => false,
         }
     }
 
@@ -152,7 +159,10 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         left.sort();
-        assert_eq!(left, ["s.lock", "s.log", "s.settings", "s.target"]);
+        assert_eq!(
+            left,
+            ["s.lock", "s.log", "s.settings", "s.tabs", "s.target"]
+        );
         assert_eq!(
             fs::read_to_string(SessionFile::Target.path_in(dir.path(), "s")).unwrap(),
             "x"

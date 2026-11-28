@@ -196,6 +196,22 @@ fn update_page_target_info_in_pages(pages: &mut [PageInfo], target: &TargetInfo)
     false
 }
 
+/// Params for a tab the session opens. On a browser the session attached to
+/// (someone else's Chrome), `AGENT_BROWSER_BACKGROUND_TABS=1` opens the tab in
+/// its own unfocused window: the person's front tab stays in front and visible
+/// (a hidden tab stops painting, so its stream freezes), and the new tab is
+/// visible in its window, so it is not throttled.
+fn new_tab_params(url: &str, owned: bool) -> CreateTargetParams {
+    let background = !owned
+        && std::env::var("AGENT_BROWSER_BACKGROUND_TABS").is_ok_and(|v| v == "1" || v == "true");
+    CreateTargetParams {
+        url: url.to_string(),
+        background: background.then_some(true),
+        new_window: background.then_some(true),
+        ..Default::default()
+    }
+}
+
 fn active_page_index_after_removal(
     active_page_index: usize,
     removed_index: usize,
@@ -1512,10 +1528,7 @@ impl BrowserManager {
             .client
             .send_command_typed(
                 "Target.createTarget",
-                &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
-                },
+                &new_tab_params("about:blank", self.owns_browser() || self.direct_page),
                 None,
             )
             .await?;
@@ -2247,10 +2260,7 @@ impl BrowserManager {
             .client
             .send_command_typed(
                 "Target.createTarget",
-                &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
-                },
+                &new_tab_params("about:blank", self.owns_browser() || self.direct_page),
                 None,
             )
             .await?;
@@ -2394,6 +2404,63 @@ impl BrowserManager {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Pointer input to a hidden tab stalls: Chrome holds each mouse move for
+    /// a frame it never paints, up to 5 s. Holds focus emulation on the active
+    /// tab for one command when it is hidden and not already kept live.
+    /// Returns the session to release with [`Self::release_input_focus`].
+    pub async fn focus_hidden_tab_for_input(&self) -> Option<String> {
+        if self.bound_target_is_gone() {
+            return None;
+        }
+        let page = self.pages.get(self.active_page_index)?;
+        if self.tab_keep_of(&page.target_id) == TabKeep::Live {
+            return None;
+        }
+        let session_id = page.session_id.clone();
+        let state = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.client.send_command(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "document.visibilityState", "returnByValue": true })),
+                Some(&session_id),
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if state["result"]["value"].as_str() != Some("hidden") {
+            return None;
+        }
+        self.client
+            .send_command(
+                "Emulation.setFocusEmulationEnabled",
+                Some(json!({ "enabled": true })),
+                Some(&session_id),
+            )
+            .await
+            .ok()?;
+        Some(session_id)
+    }
+
+    /// Ends focus emulation started by [`Self::focus_hidden_tab_for_input`],
+    /// unless the tab was kept live meanwhile.
+    pub async fn release_input_focus(&self, session_id: &str) {
+        let live = self
+            .pages
+            .iter()
+            .any(|p| p.session_id == session_id && self.tab_keep_of(&p.target_id) == TabKeep::Live);
+        if !live {
+            let _ = self
+                .client
+                .send_command(
+                    "Emulation.setFocusEmulationEnabled",
+                    Some(json!({ "enabled": false })),
+                    Some(session_id),
+                )
+                .await;
         }
     }
 
@@ -2593,10 +2660,7 @@ impl BrowserManager {
             .client
             .send_command_typed(
                 "Target.createTarget",
-                &CreateTargetParams {
-                    url: target_url.to_string(),
-                    ..Default::default()
-                },
+                &new_tab_params(target_url, self.owns_browser() || self.direct_page),
                 None,
             )
             .await?;
@@ -3075,6 +3139,40 @@ impl BrowserManager {
         self.tab_close(index, dialog_session).await
     }
 
+    /// Make a tab the active page for one command without re-binding the
+    /// session or bringing the tab to the front (`--tab`). Revives a
+    /// discarded tab and enables its domains first, like `tab_switch`.
+    pub async fn visit_tab(
+        &mut self,
+        tab_id: u32,
+        dialog_session: Option<&str>,
+    ) -> Result<(), String> {
+        let index = self
+            .pages
+            .iter()
+            .position(|p| p.tab_id == tab_id)
+            .ok_or_else(|| format!("Tab {} not found", format_tab_id(tab_id)))?;
+        let session_id = self.pages[index].session_id.clone();
+        let target_id = self.pages[index].target_id.clone();
+        self.ensure_renderer_alive(&session_id, &target_id, dialog_session)
+            .await?;
+        self.enable_domains(&session_id).await?;
+        self.active_page_index = index;
+        Ok(())
+    }
+
+    /// Make `tab_id` active again after a [`Self::visit_tab`]. Returns false
+    /// when that tab is gone.
+    pub fn return_to_tab(&mut self, tab_id: u32) -> bool {
+        match self.pages.iter().position(|p| p.tab_id == tab_id) {
+            Some(index) => {
+                self.active_page_index = index;
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn assign_tab_id(&mut self) -> u32 {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -3197,6 +3295,65 @@ impl BrowserManager {
     /// Returns the stable `tab_id` of the currently active page, if any.
     pub fn active_tab_id(&self) -> Option<u32> {
         self.pages.get(self.active_page_index).map(|p| p.tab_id)
+    }
+
+    /// The open tabs' ids and labels, for persistence across daemon restarts.
+    pub fn tab_ids_snapshot(&self) -> tab_binding::TabIds {
+        tab_binding::TabIds {
+            next_tab_id: self.next_tab_id,
+            tabs: self
+                .pages
+                .iter()
+                .map(|p| tab_binding::TabIdEntry {
+                    target_id: p.target_id.clone(),
+                    id: p.tab_id,
+                    label: p.label.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Give tabs the ids and labels a previous daemon assigned them. Tabs
+    /// the saved state does not know get fresh ids above every saved one, so
+    /// an id is never reused for a different tab.
+    pub fn restore_tab_ids(&mut self, saved: &tab_binding::TabIds) {
+        let mut next = saved
+            .tabs
+            .iter()
+            .map(|t| t.id.saturating_add(1))
+            .chain([saved.next_tab_id, 1])
+            .max()
+            .unwrap_or(1);
+        let mut labels: HashSet<String> = HashSet::new();
+        let mut unknown = Vec::new();
+        for (index, page) in self.pages.iter_mut().enumerate() {
+            match saved.tabs.iter().find(|t| t.target_id == page.target_id) {
+                Some(entry) => {
+                    page.tab_id = entry.id;
+                    page.label = entry
+                        .label
+                        .clone()
+                        .filter(|label| labels.insert(label.clone()));
+                }
+                None => unknown.push(index),
+            }
+        }
+        for index in unknown {
+            let page = &mut self.pages[index];
+            page.tab_id = next;
+            next += 1;
+            page.label = page.label.take().filter(|l| labels.insert(l.clone()));
+        }
+        self.next_tab_id = next;
+        // List tabs in id order, as the previous daemon did.
+        let active = self
+            .pages
+            .get(self.active_page_index)
+            .map(|p| p.target_id.clone());
+        self.pages.sort_by_key(|p| p.tab_id);
+        if let Some(index) = active.and_then(|t| self.pages.iter().position(|p| p.target_id == t)) {
+            self.active_page_index = index;
+        }
     }
 
     /// CDP target id for a tab's stable `tab_id`.
@@ -5515,6 +5672,51 @@ mod tests {
             None,
             "the session must not silently re-bind to a tab it never opened"
         );
+    }
+
+    /// A restarted daemon gives known tabs their saved ids and labels, gives
+    /// unknown tabs ids above every saved one, and keeps the active tab.
+    #[tokio::test]
+    async fn test_restore_tab_ids_keeps_known_ids_and_never_reuses_old_ones() {
+        let mut mgr = test_manager(vec![
+            page(1, TARGET_A, "https://a.example"),
+            page(2, "TARGET-NEW", "https://new.example"),
+            page(3, TARGET_B, "https://b.example"),
+        ])
+        .await;
+        mgr.active_page_index = 2;
+        let saved = tab_binding::TabIds {
+            next_tab_id: 9,
+            tabs: vec![
+                tab_binding::TabIdEntry {
+                    target_id: TARGET_B.to_string(),
+                    id: 4,
+                    label: Some("docs".to_string()),
+                },
+                tab_binding::TabIdEntry {
+                    target_id: TARGET_A.to_string(),
+                    id: 7,
+                    label: None,
+                },
+            ],
+        };
+        mgr.restore_tab_ids(&saved);
+        let ids: Vec<(u32, &str, Option<&str>)> = mgr
+            .pages
+            .iter()
+            .map(|p| (p.tab_id, p.target_id.as_str(), p.label.as_deref()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                (4, TARGET_B, Some("docs")),
+                (7, TARGET_A, None),
+                (9, "TARGET-NEW", None),
+            ]
+        );
+        assert_eq!(mgr.active_target_id().unwrap(), TARGET_B);
+        assert_eq!(mgr.assign_tab_id(), 10);
+        assert_eq!(mgr.tab_ids_snapshot().next_tab_id, 11);
     }
 
     /// The already-tracked branch: `register_discovered_page` must refresh

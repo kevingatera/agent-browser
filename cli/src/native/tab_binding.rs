@@ -105,11 +105,16 @@ pub fn save(session: &str, binding: &TabBinding) -> Result<(), String> {
     safe_binding.url = sanitize_url(&safe_binding.url);
     let raw = serde_json::to_string(&safe_binding)
         .map_err(|e| format!("cannot serialize tab binding: {}", e))?;
+    write_atomic(&path, &raw, "target")
+}
+
+/// Write `raw` to `path` through an owner-only, fsynced temp file and a rename.
+fn write_atomic(path: &std::path::Path, raw: &str, extension: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create socket dir {}: {}", dir.display(), e))?;
     }
-    let tmp = path.with_extension(format!("target.tmp.{}", std::process::id()));
+    let tmp = path.with_extension(format!("{}.tmp.{}", extension, std::process::id()));
     let write_result = (|| -> Result<(), String> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
@@ -126,7 +131,7 @@ pub fn save(session: &str, binding: &TabBinding) -> Result<(), String> {
         file.sync_all()
             .map_err(|e| format!("cannot sync tab binding file {}: {}", tmp.display(), e))?;
         drop(file);
-        fs::rename(&tmp, &path).map_err(|e| {
+        fs::rename(&tmp, path).map_err(|e| {
             format!(
                 "cannot rename tab binding file {} to {}: {}",
                 tmp.display(),
@@ -139,6 +144,47 @@ pub fn save(session: &str, binding: &TabBinding) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
     }
     write_result
+}
+
+/// A session's `t<N>` tab ids and labels, keyed by CDP target id. Kept in
+/// `{session}.tabs` so a daemon restart gives every known tab its old id and
+/// label back. `next_tab_id` only grows, so a restarted daemon never hands an
+/// old id to a different tab: `--tab t7` either names the same tab or fails.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabIds {
+    #[serde(rename = "nextTabId")]
+    pub next_tab_id: u32,
+    #[serde(default)]
+    pub tabs: Vec<TabIdEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabIdEntry {
+    #[serde(rename = "targetId")]
+    pub target_id: String,
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Load a session's saved tab ids. A missing file is `Ok(None)`.
+pub fn load_tab_ids(session: &str) -> Result<Option<TabIds>, String> {
+    let path = crate::session_files::SessionFile::Tabs.path(session);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
+    };
+    serde_json::from_str(&raw)
+        .map(Some)
+        .map_err(|e| format!("corrupt tab id file {}: {}", path.display(), e))
+}
+
+/// Persist a session's tab ids atomically.
+pub fn save_tab_ids(session: &str, ids: &TabIds) -> Result<(), String> {
+    let path = crate::session_files::SessionFile::Tabs.path(session);
+    let raw = serde_json::to_string(ids).map_err(|e| format!("cannot serialize tab ids: {}", e))?;
+    write_atomic(&path, &raw, "tabs")
 }
 
 /// Name of another live session that holds a `--pin-tab` pin on `target_id`.
@@ -195,6 +241,23 @@ pub fn clear(session: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_tab_ids_round_trip() {
+        with_socket_dir(|| {
+            assert_eq!(load_tab_ids("ids").unwrap(), None);
+            let ids = TabIds {
+                next_tab_id: 5,
+                tabs: vec![TabIdEntry {
+                    target_id: "T1".to_string(),
+                    id: 3,
+                    label: Some("docs".to_string()),
+                }],
+            };
+            save_tab_ids("ids", &ids).unwrap();
+            assert_eq!(load_tab_ids("ids").unwrap(), Some(ids));
+        });
+    }
 
     fn with_socket_dir<F: FnOnce()>(f: F) {
         let guard = crate::test_utils::EnvGuard::new(&[

@@ -545,6 +545,7 @@ pub(crate) fn extract_config_path(args: &[String]) -> Option<Option<String>> {
         "--restore-check-text",
         "--restore-check-fn",
         "--namespace",
+        "--tab",
         "--headers",
         "--executable-path",
         "--cdp",
@@ -677,6 +678,10 @@ pub struct Flags {
     pub device: Option<String>,
     pub auto_connect: bool,
     pub pin_tab: bool,
+    /// `--tab <ref>`: run this command on that tab (id, label, or CDP target
+    /// id), switching to it atomically in the daemon. Fails when the tab is
+    /// gone instead of falling back to the active tab.
+    pub tab: Option<String>,
     pub session_name: Option<String>,
     pub annotate: bool,
     pub color_scheme: Option<String>,
@@ -1060,6 +1065,7 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
         cli_restore: false,
         cli_pin_tab: false,
         cli_input_mode: false,
+        tab: None,
     };
 
     let mut i = 0;
@@ -1077,6 +1083,15 @@ pub fn try_parse_flags(args: &[String]) -> Result<Flags, String> {
             seen_command = true;
         }
         match arg {
+            s if s.starts_with("--tab=") => {
+                flags.tab = Some(s["--tab=".len()..].to_string());
+            }
+            "--tab" => {
+                // Always consume the value, even an empty or missing one, so
+                // the ref is never parsed as the command.
+                flags.tab = Some(args.get(i + 1).cloned().unwrap_or_default());
+                i += 1;
+            }
             s if s.starts_with("--restore=") => {
                 flags.cli_restore = true;
                 let value = s.strip_prefix("--restore=").unwrap_or(s);
@@ -1638,6 +1653,7 @@ pub(crate) const GLOBAL_FLAGS_WITH_VALUE: &[&str] = &[
     "--restore-check-text",
     "--restore-check-fn",
     "--namespace",
+    "--tab",
     "--headers",
     "--executable-path",
     "--cdp",
@@ -1692,6 +1708,10 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
             break;
         }
         if arg.starts_with("--restore=") {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--tab=") {
             i += 1;
             continue;
         }
@@ -3176,6 +3196,24 @@ mod tests {
         assert_eq!(flags.input_mode, "human");
         assert!(flags.cli_input_mode);
         assert_eq!(clean_args(&input), args("open example.com"));
+    }
+
+    #[test]
+    fn test_tab_pin_is_parsed_anywhere_and_removed_from_command_args() {
+        for line in [
+            "--tab t74 get url",
+            "get url --tab t74",
+            "--tab=t74 get url",
+        ] {
+            let input = args(line);
+            let flags = parse_flags(&input);
+            assert_eq!(flags.tab.as_deref(), Some("t74"), "{line}");
+            assert_eq!(clean_args(&input), args("get url"), "{line}");
+        }
+        // The value is always consumed, so it is never parsed as the command.
+        let input = args("--tab get url");
+        assert_eq!(parse_flags(&input).tab.as_deref(), Some("get"));
+        assert_eq!(parse_flags(&args("get url")).tab, None);
     }
 
     #[test]

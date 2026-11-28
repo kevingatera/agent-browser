@@ -5077,6 +5077,7 @@ mod tests {
             cli_restore: false,
             cli_pin_tab: false,
             cli_input_mode: false,
+            tab: None,
             annotate: false,
             color_scheme: None,
             download_path: None,
