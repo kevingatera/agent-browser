@@ -4471,6 +4471,13 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
         }
     }
 
+    let input_focus = match state.browser.as_ref() {
+        Some(mgr) if !firefox_routed && is_pointer_action(action) => {
+            Box::pin(mgr.focus_hidden_tab_for_input()).await
+        }
+        _ => None,
+    };
+
     let mut result = match action {
         _ if firefox_routed => {
             let before = state
@@ -4756,6 +4763,10 @@ async fn execute_command_inner(cmd: &Value, state: &mut DaemonState) -> Value {
 
     // A `--tab` command leaves the session on the tab it was on. Errors
     // still describe the tab the command ran on.
+    if let (Some(session), Some(mgr)) = (input_focus, state.browser.as_ref()) {
+        Box::pin(mgr.release_input_focus(&session)).await;
+    }
+
     let ran_on = state.browser.as_ref().and_then(|mgr| mgr.active_tab_id());
     if let Some(visit) = tab_visit.take() {
         end_tab_visit(state, visit).await;
@@ -4924,6 +4935,33 @@ fn validate_tab_pin(action: &str, cmd: &Value) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Commands that send mouse or touch input, directly or through a locator
+/// action, and so stall on a hidden tab without focus emulation.
+fn is_pointer_action(action: &str) -> bool {
+    matches!(
+        action,
+        "click"
+            | "dblclick"
+            | "hover"
+            | "check"
+            | "uncheck"
+            | "mouse"
+            | "tap"
+            | "drag"
+            | "wheel"
+            | "scroll"
+            | "find"
+            | "nth"
+            | "getbyrole"
+            | "getbytext"
+            | "getbylabel"
+            | "getbyplaceholder"
+            | "getbyalttext"
+            | "getbytitle"
+            | "getbytestid"
+    )
 }
 
 /// A tab `--tab` made active for one command, to be left again afterwards.

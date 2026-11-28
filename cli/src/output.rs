@@ -3567,8 +3567,9 @@ pass --no-pin-tab to turn it off again.
 The active tab is shared by every client of the session: another agent or
 the dashboard tab bar running `tab <ref>` moves it for everyone. When a
 session is shared, pin each command with the global `--tab <ref>` flag, for
-example `agent-browser --tab t3 click @e2`. Each tab keeps its own snapshot
-refs while the session is on another tab, and a ref used on the wrong tab
+example `agent-browser --tab t3 click @e2`; it runs there without moving the
+session. Each tab keeps its own snapshot refs and frame selection while the
+session is on another tab, and a ref used on the wrong tab
 fails with a stale-ref error that names the tab it belongs to. Tab ids and
 labels are saved per session by CDP target id, so they stay the same after a
 daemon restart, and an id is never reused for a different tab.
@@ -5123,9 +5124,9 @@ Options:
                              data.targetId and optional sanitized data.lastUrl. Sticky per session.
   --no-pin-tab               Disable a sticky pin previously enabled with --pin-tab
   --tab <ref>                Run this command on tab <ref> (t<N>, label, or CDP target id)
-                             without a separate `tab` call. The switch and the command
-                             run as one daemon request, so another client (a second
-                             agent, the dashboard) cannot move the session in between.
+                             without moving the session: its bound tab, the front tab
+                             and what the dashboard shows stay put, and no other client
+                             (a second agent, the dashboard) can act in between.
                              A tab that is gone fails with code=tab_not_found; there is
                              no fallback to the active tab. Not for `tab` commands.
   --color-scheme <scheme>    Color scheme: dark, light, no-preference (or AGENT_BROWSER_COLOR_SCHEME)
@@ -5249,6 +5250,7 @@ Environment:
                                  stopped. After daemon exit, inspect and stop the browser in Cloud.
   AGENT_BROWSER_AUTO_CONNECT     Auto-discover and connect to running Chrome
   AGENT_BROWSER_PIN_TAB          Pin the session to its bound tab (strict tab binding)
+  AGENT_BROWSER_BACKGROUND_TABS  Open new tabs in an attached browser in a background window
   AGENT_BROWSER_ALLOW_FILE_ACCESS Allow file:// URLs to access local files
   AGENT_BROWSER_HIDE_SCROLLBARS  Hide scrollbars in headless Chromium screenshots (default: true)
   AGENT_BROWSER_COLOR_SCHEME     Color scheme preference (dark, light, no-preference)

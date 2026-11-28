@@ -154,6 +154,8 @@ pub struct CreateTargetParams {
     pub background: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_window: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -619,10 +621,20 @@ mod tests {
             url: "about:blank".to_string(),
             background: Some(true),
             hidden: Some(true),
+            new_window: None,
         };
         assert_eq!(
             serde_json::to_string(&hidden).unwrap(),
             r#"{"url":"about:blank","background":true,"hidden":true}"#
+        );
+
+        let window = CreateTargetParams {
+            new_window: Some(true),
+            ..plain
+        };
+        assert_eq!(
+            serde_json::to_string(&window).unwrap(),
+            r#"{"url":"about:blank","newWindow":true}"#
         );
     }
 }

@@ -196,6 +196,22 @@ fn update_page_target_info_in_pages(pages: &mut [PageInfo], target: &TargetInfo)
     false
 }
 
+/// Params for a tab the session opens. On a browser the session attached to
+/// (someone else's Chrome), `AGENT_BROWSER_BACKGROUND_TABS=1` opens the tab in
+/// its own unfocused window: the person's front tab stays in front and visible
+/// (a hidden tab stops painting, so its stream freezes), and the new tab is
+/// visible in its window, so it is not throttled.
+fn new_tab_params(url: &str, owned: bool) -> CreateTargetParams {
+    let background = !owned
+        && std::env::var("AGENT_BROWSER_BACKGROUND_TABS").is_ok_and(|v| v == "1" || v == "true");
+    CreateTargetParams {
+        url: url.to_string(),
+        background: background.then_some(true),
+        new_window: background.then_some(true),
+        ..Default::default()
+    }
+}
+
 fn active_page_index_after_removal(
     active_page_index: usize,
     removed_index: usize,
@@ -1512,10 +1528,7 @@ impl BrowserManager {
             .client
             .send_command_typed(
                 "Target.createTarget",
-                &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
-                },
+                &new_tab_params("about:blank", self.owns_browser() || self.direct_page),
                 None,
             )
             .await?;
@@ -2247,10 +2260,7 @@ impl BrowserManager {
             .client
             .send_command_typed(
                 "Target.createTarget",
-                &CreateTargetParams {
-                    url: "about:blank".to_string(),
-                    ..Default::default()
-                },
+                &new_tab_params("about:blank", self.owns_browser() || self.direct_page),
                 None,
             )
             .await?;
@@ -2394,6 +2404,63 @@ impl BrowserManager {
                 }
                 Err(error)
             }
+        }
+    }
+
+    /// Pointer input to a hidden tab stalls: Chrome holds each mouse move for
+    /// a frame it never paints, up to 5 s. Holds focus emulation on the active
+    /// tab for one command when it is hidden and not already kept live.
+    /// Returns the session to release with [`Self::release_input_focus`].
+    pub async fn focus_hidden_tab_for_input(&self) -> Option<String> {
+        if self.bound_target_is_gone() {
+            return None;
+        }
+        let page = self.pages.get(self.active_page_index)?;
+        if self.tab_keep_of(&page.target_id) == TabKeep::Live {
+            return None;
+        }
+        let session_id = page.session_id.clone();
+        let state = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.client.send_command(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "document.visibilityState", "returnByValue": true })),
+                Some(&session_id),
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if state["result"]["value"].as_str() != Some("hidden") {
+            return None;
+        }
+        self.client
+            .send_command(
+                "Emulation.setFocusEmulationEnabled",
+                Some(json!({ "enabled": true })),
+                Some(&session_id),
+            )
+            .await
+            .ok()?;
+        Some(session_id)
+    }
+
+    /// Ends focus emulation started by [`Self::focus_hidden_tab_for_input`],
+    /// unless the tab was kept live meanwhile.
+    pub async fn release_input_focus(&self, session_id: &str) {
+        let live = self
+            .pages
+            .iter()
+            .any(|p| p.session_id == session_id && self.tab_keep_of(&p.target_id) == TabKeep::Live);
+        if !live {
+            let _ = self
+                .client
+                .send_command(
+                    "Emulation.setFocusEmulationEnabled",
+                    Some(json!({ "enabled": false })),
+                    Some(session_id),
+                )
+                .await;
         }
     }
 
@@ -2593,10 +2660,7 @@ impl BrowserManager {
             .client
             .send_command_typed(
                 "Target.createTarget",
-                &CreateTargetParams {
-                    url: target_url.to_string(),
-                    ..Default::default()
-                },
+                &new_tab_params(target_url, self.owns_browser() || self.direct_page),
                 None,
             )
             .await?;
