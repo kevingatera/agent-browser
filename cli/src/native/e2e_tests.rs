@@ -33839,18 +33839,20 @@ fn passkey_raw_id_script_for(uuid: &str) -> String {
 /// the result back on `window.opener`. Opened on its own it does nothing.
 const PASSKEY_POPUP_FIXTURE_HTML: &str = r#"<!doctype html><title>passkey popup fixture</title><body>passkey popup fixture
 <script>
+window.addEventListener('message', (event) => { window.passkeyPopupResult = event.data; });
 (async () => {
   if (!window.opener) return;
-  // An immediate get hangs in headless Chrome while the popup is still loading,
-  // so the popup waits a second first.
-  await new Promise((r) => setTimeout(r, 1000));
+  // Stands in for the challenge fetch a real site makes first. CDP cannot pause
+  // a popup a page opens, so its first script runs before the authenticator is
+  // attached, and a get sent in those first milliseconds waits for a real device.
+  await new Promise((r) => setTimeout(r, 500));
   try {
     const cred = await navigator.credentials.get({ publicKey: {
       challenge: new Uint8Array(32).fill(7), rpId: 'localhost', allowCredentials: [], userVerification: 'required',
     } });
-    window.opener.passkeyPopupRawId = Array.from(new Uint8Array(cred.rawId)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    window.opener.postMessage(Array.from(new Uint8Array(cred.rawId)).map((b) => b.toString(16).padStart(2, '0')).join(''), '*');
   } catch (error) {
-    window.opener.passkeyPopupError = String(error);
+    window.opener.postMessage(String(error), '*');
   }
 })();
 </script></body>"#;
@@ -34307,9 +34309,12 @@ async fn e2e_passkey_popup_opened_by_a_page_signs_in_on_load() {
         )
         .await,
     );
+    // The opener is another site, as with a sign-in popup from an identity
+    // provider. The popup runs in its own renderer.
+    let opener = origin.replace("localhost", "127.0.0.1");
     assert_success(
         &execute_command(
-            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &json!({ "id": "2", "action": "navigate", "url": opener }),
             &mut state,
         )
         .await,
@@ -34324,29 +34329,23 @@ async fn e2e_passkey_popup_opened_by_a_page_signs_in_on_load() {
 
     // The page opens a popup that calls WebAuthn as soon as it loads.
     let opened = execute_command(
-        &json!({ "id": "4", "action": "evaluate", "script": "window.open(location.href) !== null" }),
+        &json!({ "id": "4", "action": "evaluate", "script": format!("window.open('{origin}') !== null") }),
         &mut state,
     )
     .await;
     assert_success(&opened);
 
-    // WebAuthn needs the popup to be the focused tab, so the poll stays on the
-    // popup and reads the result the popup wrote to its opener.
+    // The popup signs in on load and posts the result to its opener, which the
+    // poll reads without switching tabs.
     let mut outcome = String::new();
     for attempt in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        assert_success(
-            &execute_command(
-                &json!({ "id": format!("switch-{attempt}"), "action": "tab_switch", "tabId": "t2" }),
-                &mut state,
-            )
-            .await,
-        );
         let read = execute_command(
             &json!({
                 "id": format!("read-{attempt}"),
                 "action": "evaluate",
-                "script": "window.opener.passkeyPopupRawId || window.opener.passkeyPopupError || ''",
+                "script": "window.passkeyPopupResult || ''",
+                "targetTab": "t1",
             }),
             &mut state,
         )
@@ -34364,6 +34363,172 @@ async fn e2e_passkey_popup_opened_by_a_page_signs_in_on_load() {
         outcome,
         PASSKEY_TEST_UUID.replace('-', ""),
         "the popup's get must succeed with the imported passkey"
+    );
+
+    let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    server.abort();
+}
+
+/// Reports focus and visibility of the page.
+const PASSKEY_FOCUS_STATE_SCRIPT: &str =
+    "JSON.stringify({ focus: document.hasFocus(), visibility: document.visibilityState })";
+
+/// Registers a passkey and resolves to `ok`, or to the error text.
+const PASSKEY_CREATE_OUTCOME_SCRIPT: &str = r#"(async () => {
+  try {
+    await navigator.credentials.create({ publicKey: {
+      challenge: new Uint8Array(32), rp: { id: 'localhost', name: 'fixture' },
+      user: { id: new Uint8Array([9]), name: 'bob', displayName: 'bob' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+      authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+    } });
+    return 'ok';
+  } catch (error) {
+    return String(error);
+  }
+})()"#;
+
+/// Runs `script` on `tab` with `--tab`, bounded so a stalled page fails the test
+/// instead of hanging it, and returns the evaluate reply.
+async fn evaluate_pinned(state: &mut DaemonState, id: &str, tab: &str, script: &str) -> Value {
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        execute_command(
+            &json!({ "id": id, "action": "evaluate", "script": script, "targetTab": tab }),
+            state,
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("evaluate on {tab} hung"));
+    assert_success(&reply);
+    reply
+}
+
+/// The tab id of the open tab with this CDP target id, polling until the daemon
+/// has discovered it.
+async fn wait_for_tab_with_target(state: &mut DaemonState, target_id: &str) -> String {
+    for attempt in 0..40 {
+        let listed = execute_command(
+            &json!({ "id": format!("list-{attempt}"), "action": "tab_list" }),
+            state,
+        )
+        .await;
+        assert_success(&listed);
+        let found = get_data(&listed)["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tab| tab["targetId"] == target_id)
+            .map(|tab| tab["tabId"].as_str().unwrap().to_string());
+        if let Some(tab) = found {
+            return tab;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the daemon never listed target {target_id}");
+}
+
+/// Chrome signs in from any tab, but registers a passkey only from a tab that
+/// is visible: the front tab of its window, focused or not.
+#[tokio::test]
+#[ignore]
+async fn e2e_passkey_background_tabs_sign_in_with_a_pinned_command() {
+    let (origin, server) = serve_passkey_page(PASSKEY_FIXTURE_HTML).await;
+    let vault = tempfile::tempdir().unwrap();
+    let file = vault.path().join("vault-item.json");
+    std::fs::write(&file, passkey_bitwarden_item().to_string()).unwrap();
+    let mut state = DaemonState::new();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &json!({ "id": "2", "action": "navigate", "url": origin }),
+            &mut state,
+        )
+        .await,
+    );
+    assert_success(
+        &execute_command(
+            &cli_command("3", &["passkey", "import", file.to_str().unwrap()]),
+            &mut state,
+        )
+        .await,
+    );
+    let raw_id = PASSKEY_TEST_UUID.replace('-', "");
+
+    // The target `AGENT_BROWSER_BACKGROUND_TABS=1` opens on an attached browser:
+    // its own window, behind the one in front.
+    let created = state
+        .browser
+        .as_ref()
+        .unwrap()
+        .client
+        .send_command(
+            "Target.createTarget",
+            Some(json!({ "url": origin, "newWindow": true, "background": true })),
+            None,
+        )
+        .await
+        .unwrap();
+    let window_tab =
+        wait_for_tab_with_target(&mut state, created["targetId"].as_str().unwrap()).await;
+    // A tab hidden behind t1 in t1's window.
+    let opened = execute_command(
+        &json!({ "id": "4", "action": "tab_new", "url": origin }),
+        &mut state,
+    )
+    .await;
+    assert_success(&opened);
+    let hidden_tab = get_data(&opened)["tabId"].as_str().unwrap().to_string();
+    assert_success(
+        &execute_command(
+            &json!({ "id": "5", "action": "tab_switch", "tabId": "t1" }),
+            &mut state,
+        )
+        .await,
+    );
+
+    let seen = evaluate_pinned(&mut state, "6", &window_tab, PASSKEY_FOCUS_STATE_SCRIPT).await;
+    assert_eq!(
+        get_data(&seen)["result"],
+        r#"{"focus":false,"visibility":"visible"}"#
+    );
+    let asserted = evaluate_pinned(&mut state, "7", &window_tab, &passkey_assertion_script()).await;
+    assert_passkey_assertion(&passkey_script_result(&asserted), &raw_id);
+    let registered =
+        evaluate_pinned(&mut state, "8", &window_tab, PASSKEY_CREATE_OUTCOME_SCRIPT).await;
+    assert_eq!(get_data(&registered)["result"], "ok");
+
+    let mut hidden = String::new();
+    for attempt in 0..20 {
+        let seen = evaluate_pinned(
+            &mut state,
+            &format!("9-{attempt}"),
+            &hidden_tab,
+            PASSKEY_FOCUS_STATE_SCRIPT,
+        )
+        .await;
+        hidden = get_data(&seen)["result"].as_str().unwrap().to_string();
+        if hidden.contains(r#""visibility":"hidden""#) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(hidden, r#"{"focus":false,"visibility":"hidden"}"#);
+    let asserted =
+        evaluate_pinned(&mut state, "10", &hidden_tab, &passkey_assertion_script()).await;
+    assert_passkey_assertion(&passkey_script_result(&asserted), &raw_id);
+    let refused =
+        evaluate_pinned(&mut state, "11", &hidden_tab, PASSKEY_CREATE_OUTCOME_SCRIPT).await;
+    let refused = get_data(&refused)["result"].as_str().unwrap().to_string();
+    assert!(
+        refused.contains("NotAllowedError") && refused.contains("focus"),
+        "Chrome refuses a registration from a hidden tab: {refused}"
     );
 
     let _ = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
