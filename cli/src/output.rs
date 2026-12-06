@@ -196,7 +196,7 @@ fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> 
                 }
                 if flag("tabHidden") {
                     text.push_str(
-                        "\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show the tab in Chrome or run `agent-browser bringtofront`.",
+                        "\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show it in Chrome or switch to it with `agent-browser tab <id>`.",
                     );
                 } else if flag("keptVisible") {
                     text.push_str("\nTab: hidden in Chrome, kept painting for the stream");
@@ -5608,7 +5608,7 @@ mod tests {
 
         assert_eq!(
             rendered,
-            "Streaming enabled on ws://127.0.0.1:9223\nConnected: true\nScreencasting: true\nViewers: 1\nLast frame: none since the screencast started 8.1 s ago\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show the tab in Chrome or run `agent-browser bringtofront`."
+            "Streaming enabled on ws://127.0.0.1:9223\nConnected: true\nScreencasting: true\nViewers: 1\nLast frame: none since the screencast started 8.1 s ago\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show it in Chrome or switch to it with `agent-browser tab <id>`."
         );
     }
 
