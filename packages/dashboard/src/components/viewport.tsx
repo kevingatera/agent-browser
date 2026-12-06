@@ -1061,7 +1061,7 @@ export function Viewport() {
             {browserConnected
               ? LIVE_VIEW_ENGINES.has(engine)
                 ? castProblem === "tabHidden"
-                  ? "The tab is hidden in Chrome, so it is not painting. Show it in Chrome or switch to it with agent-browser tab."
+                  ? "The tab is hidden in Chrome, so it is not painting. Show it in Chrome or run agent-browser bringtofront."
                   : castProblem === "stalled"
                     ? "Chrome has sent no frames for this tab yet."
                     : "Waiting for frames..."

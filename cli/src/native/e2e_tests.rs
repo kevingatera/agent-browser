@@ -6054,6 +6054,54 @@ async fn e2e_tab_keep_frozen_ends_with_an_attached_session() {
     assert_success(&execute_command(&json!({ "id": "99", "action": "close" }), &mut host).await);
 }
 
+/// In a browser someone else is using, switching the session's tab leaves the
+/// person's front tab in front. Only `bringtofront` changes the front tab.
+#[tokio::test]
+#[ignore]
+async fn e2e_tab_switch_in_an_attached_browser_keeps_the_front_tab() {
+    let (guard, _dir) = binding_test_env();
+    let (mut host, ws_url) = launch_binding_host(&guard).await;
+    let mut session =
+        attach_pinned_session(&guard, "e2e-switch-front", &ws_url, "data:text/html,agent").await;
+    let mut run = async |state: &mut DaemonState, action: &str, mut cmd: Value| {
+        cmd["id"] = json!(action);
+        cmd["action"] = json!(action);
+        let resp = execute_command(&cmd, state).await;
+        assert_success(&resp);
+        resp
+    };
+    let first = run(&mut session, "tab_list", json!({})).await;
+    let first = get_data(&first)["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tab| tab["active"] == true)
+        .expect("an active tab")["tabId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut session, "tab_new", json!({})).await;
+    run(&mut host, "bringtofront", json!({})).await;
+    let mut person_sees = async |host: &mut DaemonState| {
+        let script = json!({ "script": "document.visibilityState" });
+        let resp = run(host, "evaluate", script).await;
+        get_data(&resp)["result"].clone()
+    };
+    assert_eq!(person_sees(&mut host).await, "visible");
+
+    run(&mut session, "tab_switch", json!({ "tabId": first })).await;
+    assert_eq!(
+        person_sees(&mut host).await,
+        "visible",
+        "the switch hid the person's tab"
+    );
+
+    run(&mut session, "bringtofront", json!({})).await;
+    assert_eq!(person_sees(&mut host).await, "hidden");
+    run(&mut session, "close", json!({})).await;
+    run(&mut host, "close", json!({})).await;
+}
+
 #[tokio::test]
 #[ignore]
 async fn e2e_tab_ids_not_reused() {

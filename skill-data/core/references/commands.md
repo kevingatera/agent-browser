@@ -349,6 +349,8 @@ agent-browser tab keep frozen <t<N>|label>     # Pause a background tab until yo
 agent-browser window new                       # New window
 ```
 
+`tab <ref>` brings the tab to the front only in a headless browser agent-browser launched. In a headed or attached browser it moves the session without raising the window, so the browser does not take focus from the app you are using, and a person's front tab in a shared Chrome stays in front. A tab behind another one still works: clicks and other pointer commands get focus emulation for the command, and the live stream keeps the tab painting while someone watches. Chrome does slow timers in a tab it is not showing; `tab keep live` keeps a tab at full speed. Run `agent-browser bringtofront` (or `--tab <ref> bringtofront`) when a tab has to be the front tab, for example to register a passkey.
+
 Tab ids are stable strings of the form `t1`, `t2`, `t3`. They're never reused within a session, so the same id keeps referring to the same tab across commands. Positional integers are **not** accepted — `tab 2` errors with a teaching message; use `t2`.
 
 User-assigned labels (`docs`, `app`, `admin`) are interchangeable with ids everywhere a tab ref is accepted. Labels are the agent-friendly way to write multi-tab workflows:

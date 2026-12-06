@@ -2841,11 +2841,17 @@ impl BrowserManager {
         // An explicit switch re-binds the session and clears any tab_gone.
         self.bind_active_target();
 
-        // Bring tab to front
-        let _ = self
-            .client
-            .send_command("Page.bringToFront", None, Some(&session_id))
-            .await;
+        // Only a headless browser the daemon launched brings the tab to the
+        // front. In a headed or attached browser that raises the window,
+        // takes focus from the app the person is using, and hides the tab
+        // they had in front. The stream keeps a hidden tab painting, and
+        // `bringtofront` does it on request.
+        if self.browser_process.is_some() && self.headless {
+            let _ = self
+                .client
+                .send_command("Page.bringToFront", None, Some(&session_id))
+                .await;
+        }
 
         // A dialog-blocked tab cannot answer script evaluation until the dialog
         // is resolved, so fall back to the last known url/title instead of
