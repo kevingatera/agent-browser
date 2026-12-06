@@ -196,7 +196,7 @@ fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> 
                 }
                 if flag("tabHidden") {
                     text.push_str(
-                        "\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show it in Chrome or switch to it with `agent-browser tab <id>`.",
+                        "\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show it in Chrome or run `agent-browser bringtofront`.",
                     );
                 } else if flag("keptVisible") {
                     text.push_str("\nTab: hidden in Chrome, kept painting for the stream");
@@ -2371,6 +2371,29 @@ Examples:
     "open" \
     "network route * --abort --resource-type script" \
     "navigate http://localhost:3000/target"
+"##
+        }
+        "bringtofront" => {
+            r##"
+agent-browser bringtofront - Bring the active tab to the front of its window
+
+Usage: agent-browser bringtofront
+
+Makes the session's active tab the front tab of its browser window, which
+also raises the window and, on macOS, takes focus from the app in front. In a
+headed or attached browser, `tab <ref>` leaves the window alone, and a tab
+behind another one keeps working (the live stream keeps it painting). Use
+this when a page needs a really visible tab, for example to register a
+passkey.
+
+Global Options:
+  --json               Output as JSON
+  --session <name>     Session name: Unicode letters/numbers, hyphens, and underscores only
+  --tab <ref>          Bring that tab to the front instead of the active one
+
+Examples:
+  agent-browser bringtofront
+  agent-browser --tab docs bringtofront
 "##
         }
         "back" => {
@@ -4895,6 +4918,7 @@ Navigation:
   back                       Go back
   forward                    Go forward
   reload                     Reload page
+  bringtofront               Bring the active tab to the front of its window
 
 Get Info:  agent-browser get <what> [selector]
   text, html, value, attr <name>, title, url, count, box, styles, cdp-url
@@ -5608,7 +5632,7 @@ mod tests {
 
         assert_eq!(
             rendered,
-            "Streaming enabled on ws://127.0.0.1:9223\nConnected: true\nScreencasting: true\nViewers: 1\nLast frame: none since the screencast started 8.1 s ago\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show it in Chrome or switch to it with `agent-browser tab <id>`."
+            "Streaming enabled on ws://127.0.0.1:9223\nConnected: true\nScreencasting: true\nViewers: 1\nLast frame: none since the screencast started 8.1 s ago\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show it in Chrome or run `agent-browser bringtofront`."
         );
     }
 
