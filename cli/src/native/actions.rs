@@ -13767,7 +13767,7 @@ async fn current_stream_status(state: &DaemonState) -> Value {
         None => false,
     };
 
-    json!({
+    let mut status = json!({
         "enabled": state.stream_server.is_some(),
         "port": state
             .stream_server
@@ -13776,7 +13776,11 @@ async fn current_stream_status(state: &DaemonState) -> Value {
             .unwrap_or(Value::Null),
         "connected": connected,
         "screencasting": connected && (state.screencasting || runtime_screencasting),
-    })
+    });
+    if let (Some(server), Some(object)) = (state.stream_server.as_ref(), status.as_object_mut()) {
+        object.extend(server.cast_health().await);
+    }
+    status
 }
 
 async fn handle_stream_enable(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {

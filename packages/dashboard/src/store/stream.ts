@@ -31,6 +31,7 @@ export const streamConnectedAtom = atom(false);
 export const browserConnectedAtom = atom(false);
 export const screencastingAtom = atom(false);
 export const recordingAtom = atom(false);
+export const castProblemAtom = atom<"tabHidden" | "stalled" | null>(null);
 export const viewportWidthAtom = atom(1280);
 export const viewportHeightAtom = atom(720);
 export const currentFrameAtom = atom<StreamFrame | null>(null);
@@ -87,6 +88,7 @@ export function useStreamSync(port: number) {
   const setBrowserConnected = useSetAtom(browserConnectedAtom);
   const setScreencasting = useSetAtom(screencastingAtom);
   const setRecording = useSetAtom(recordingAtom);
+  const setCastProblem = useSetAtom(castProblemAtom);
   const setVpWidth = useSetAtom(viewportWidthAtom);
   const setVpHeight = useSetAtom(viewportHeightAtom);
   const setFrame = useSetAtom(currentFrameAtom);
@@ -114,6 +116,7 @@ export function useStreamSync(port: number) {
       setConnected(false);
       setBrowserConnected(false);
       setScreencasting(false);
+      setCastProblem(null);
       setRecording(false);
       setVpWidth(1280);
       setVpHeight(720);
@@ -123,7 +126,7 @@ export function useStreamSync(port: number) {
       setTabs([]);
       setEngine("");
     }
-  }, [port, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine]);
+  }, [port, setConnected, setBrowserConnected, setScreencasting, setCastProblem, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine]);
 
   const connect = useCallback(() => {
     if (port <= 0) return;
@@ -178,6 +181,9 @@ export function useStreamSync(port: number) {
           setBrowserConnected(msg.connected);
           setScreencasting(msg.screencasting);
           if (msg.recording != null) setRecording(msg.recording);
+          setCastProblem(
+            msg.tabHidden ? "tabHidden" : msg.stalled ? "stalled" : null,
+          );
           setVpWidth(msg.viewportWidth);
           setVpHeight(msg.viewportHeight);
           if (msg.engine) {
@@ -245,7 +251,7 @@ export function useStreamSync(port: number) {
           break;
       }
     };
-  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache]);
+  }, [port, setWsRef, setConnected, setBrowserConnected, setScreencasting, setCastProblem, setRecording, setVpWidth, setVpHeight, setFrame, setEvents, setConsoleLogs, setTabs, setEngine, setTabCache, setEngineCache]);
 
   useEffect(() => {
     connect();
