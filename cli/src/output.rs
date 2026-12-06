@@ -177,9 +177,32 @@ fn format_stream_status_text(action: Option<&str>, data: &serde_json::Value) -> 
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
-            Some(format!(
+            let mut text = format!(
                 "Streaming enabled on ws://127.0.0.1:{port}\nConnected: {connected}\nScreencasting: {screencasting}"
-            ))
+            );
+            if let Some(viewers) = data.get("viewers").and_then(|v| v.as_u64()) {
+                text.push_str(&format!("\nViewers: {viewers}"));
+            }
+            // The cast runs only while a viewer is connected.
+            if let Some(cast_ms) = data.get("castMs").and_then(|v| v.as_u64()) {
+                let seconds = |ms: u64| format!("{:.1} s", ms as f64 / 1000.0);
+                let flag = |key: &str| data.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+                match data.get("lastFrameMs").and_then(|v| v.as_u64()) {
+                    Some(age) => text.push_str(&format!("\nLast frame: {} ago", seconds(age))),
+                    None => text.push_str(&format!(
+                        "\nLast frame: none since the screencast started {} ago",
+                        seconds(cast_ms)
+                    )),
+                }
+                if flag("tabHidden") {
+                    text.push_str(
+                        "\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show it in Chrome or switch to it with `agent-browser tab <id>`.",
+                    );
+                } else if flag("keptVisible") {
+                    text.push_str("\nTab: hidden in Chrome, kept painting for the stream");
+                }
+            }
+            Some(text)
         }
         _ => None,
     }
@@ -5563,6 +5586,29 @@ mod tests {
         assert_eq!(
             rendered,
             "Streaming enabled on ws://127.0.0.1:9223\nConnected: true\nScreencasting: false"
+        );
+    }
+
+    #[test]
+    fn test_format_stream_status_text_says_why_no_frames_arrive() {
+        let data = json!({
+            "enabled": true,
+            "port": 9223,
+            "connected": true,
+            "screencasting": true,
+            "viewers": 1,
+            "castMs": 8100,
+            "lastFrameMs": null,
+            "stalled": true,
+            "tabHidden": true,
+            "keptVisible": false
+        });
+
+        let rendered = super::format_stream_status_text(Some("stream_status"), &data).unwrap();
+
+        assert_eq!(
+            rendered,
+            "Streaming enabled on ws://127.0.0.1:9223\nConnected: true\nScreencasting: true\nViewers: 1\nLast frame: none since the screencast started 8.1 s ago\nTab: hidden in Chrome, so it paints nothing and no frames arrive. Show it in Chrome or switch to it with `agent-browser tab <id>`."
         );
     }
 

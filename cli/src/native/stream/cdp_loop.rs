@@ -11,6 +11,190 @@ use crate::native::network;
 
 use super::timestamp_ms;
 
+/// How long a running screencast may go without its first frame before
+/// `stream status` and the dashboard call it stalled.
+const STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How often a quiet screencast checks that its tab can still paint.
+const RECHECK_PAINT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the streamed tab can paint.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabPaint {
+    /// Not checked yet, or the check got no answer.
+    #[default]
+    Unknown,
+    Visible,
+    /// Hidden in Chrome, rendered through focus emulation held by the stream.
+    KeptVisible,
+    /// Hidden in Chrome and still not rendering, so no frames can arrive.
+    Hidden,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct CastState {
+    started: Option<std::time::Instant>,
+    last_frame: Option<std::time::Instant>,
+    paint: TabPaint,
+}
+
+/// How the running screencast is doing, shared by the CDP loop, new stream
+/// clients and `stream status`.
+#[derive(Debug, Default)]
+pub(crate) struct CastHealth(std::sync::Mutex<CastState>);
+
+impl CastHealth {
+    fn start(&self, paint: TabPaint) {
+        *self.0.lock().unwrap() = CastState {
+            started: Some(std::time::Instant::now()),
+            last_frame: None,
+            paint,
+        };
+    }
+
+    fn stop(&self) {
+        *self.0.lock().unwrap() = CastState::default();
+    }
+
+    fn frame(&self) {
+        self.0.lock().unwrap().last_frame = Some(std::time::Instant::now());
+    }
+
+    fn set_paint(&self, paint: TabPaint) {
+        self.0.lock().unwrap().paint = paint;
+    }
+
+    fn paint(&self) -> TabPaint {
+        self.0.lock().unwrap().paint
+    }
+
+    fn quiet_for(&self, quiet: std::time::Duration) -> bool {
+        let state = *self.0.lock().unwrap();
+        match (state.started, state.last_frame) {
+            (Some(_), Some(frame)) => frame.elapsed() >= quiet,
+            (Some(started), None) => started.elapsed() >= quiet,
+            (None, _) => false,
+        }
+    }
+
+    /// The fields every stream status message and `stream status` carry.
+    pub(crate) fn fields(&self) -> serde_json::Map<String, Value> {
+        let state = *self.0.lock().unwrap();
+        let stalled = state.last_frame.is_none()
+            && state
+                .started
+                .is_some_and(|started| started.elapsed() >= STALL_AFTER);
+        let mut fields = serde_json::Map::new();
+        fields.insert("tabHidden".into(), json!(state.paint == TabPaint::Hidden));
+        fields.insert(
+            "keptVisible".into(),
+            json!(state.paint == TabPaint::KeptVisible),
+        );
+        fields.insert("stalled".into(), json!(stalled));
+        fields.insert(
+            "lastFrameMs".into(),
+            json!(state
+                .last_frame
+                .map(|frame| frame.elapsed().as_millis() as u64)),
+        );
+        fields.insert(
+            "castMs".into(),
+            json!(state
+                .started
+                .map(|started| started.elapsed().as_millis() as u64)),
+        );
+        fields
+    }
+}
+
+/// The status fields worth announcing when they change: tab hidden, kept
+/// visible, stalled.
+fn health_flags(health: &CastHealth) -> [bool; 3] {
+    let fields = health.fields();
+    ["tabHidden", "keptVisible", "stalled"].map(|key| fields[key] == true)
+}
+
+/// Adds the cast health fields to a stream status message.
+pub(crate) fn with_health(mut status: Value, health: &CastHealth) -> Value {
+    if let Some(object) = status.as_object_mut() {
+        object.extend(health.fields());
+    }
+    status
+}
+
+/// Whether the page reports itself hidden, or None without an answer.
+async fn page_hidden(client: &CdpClient, session_id: Option<&str>) -> Option<bool> {
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.send_command(
+            "Runtime.evaluate",
+            Some(json!({ "expression": "document.visibilityState", "returnByValue": true })),
+            session_id,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    reply["result"]["value"]
+        .as_str()
+        .map(|state| state == "hidden")
+}
+
+/// Chrome paints no hidden tab, so a screencast of one gets no frames: after a
+/// browser restart the window can come back with no visible tab, and a tab can
+/// sit behind another tab or window. Focus emulation makes the tab render
+/// where it is. Bringing it to the front would also render it, but would hide
+/// whatever tab a person has in front of that window.
+async fn keep_tab_painting(client: &CdpClient, session_id: Option<&str>) -> TabPaint {
+    match page_hidden(client, session_id).await {
+        None => return TabPaint::Unknown,
+        Some(false) => return TabPaint::Visible,
+        Some(true) => {}
+    }
+    let _ = client
+        .send_command(
+            "Emulation.setFocusEmulationEnabled",
+            Some(json!({ "enabled": true })),
+            session_id,
+        )
+        .await;
+    match page_hidden(client, session_id).await {
+        Some(false) => TabPaint::KeptVisible,
+        _ => TabPaint::Hidden,
+    }
+}
+
+/// Ends the focus emulation [`keep_tab_painting`] started, unless the tab is
+/// kept live (`tab keep live` holds the same emulation).
+async fn stop_keeping_tab_painting(
+    client: &CdpClient,
+    session_id: Option<&str>,
+    last_tabs: &RwLock<Vec<Value>>,
+) {
+    let target = client
+        .send_command("Target.getTargetInfo", None, session_id)
+        .await
+        .ok()
+        .and_then(|info| info["targetInfo"]["targetId"].as_str().map(String::from));
+    let kept_live = match target {
+        Some(target) => last_tabs
+            .read()
+            .await
+            .iter()
+            .any(|tab| tab["targetId"] == target.as_str() && tab["keep"] == "live"),
+        None => false,
+    };
+    if !kept_live {
+        let _ = client
+            .send_command(
+                "Emulation.setFocusEmulationEnabled",
+                Some(json!({ "enabled": false })),
+                session_id,
+            )
+            .await;
+    }
+}
+
 /// Capture time of a screencast frame, in epoch milliseconds.
 ///
 /// CDP sends `Network.TimeSinceEpoch`, a float in seconds; reading it as an
@@ -127,6 +311,7 @@ pub(super) async fn cdp_event_loop(
     last_tabs: Arc<RwLock<Vec<Value>>>,
     last_engine: Arc<RwLock<String>>,
     recording: Arc<Mutex<bool>>,
+    cast_health: Arc<CastHealth>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     // CDP broadcasts are not replayed to new subscribers. Preserve the receiver
@@ -198,17 +383,38 @@ pub(super) async fn cdp_event_loop(
                     *sc = supports_screencast;
                 }
 
-                let rec = *recording.lock().await;
-                let status = json!({
-                    "type": "status",
-                    "connected": true,
-                    "screencasting": supports_screencast,
-                    "viewportWidth": vw,
-                    "viewportHeight": vh,
-                    "engine": eng,
-                    "recording": rec,
-                });
-                let _ = frame_tx.send(status.to_string());
+                let paint = if supports_screencast {
+                    keep_tab_painting(&client_arc, session_id.as_deref()).await
+                } else {
+                    TabPaint::Unknown
+                };
+                // Focus emulation was turned on for a hidden tab, whether or not it helped.
+                let mut holding_paint = matches!(paint, TabPaint::KeptVisible | TabPaint::Hidden);
+                cast_health.start(paint);
+
+                let status_message = |rec: bool| {
+                    with_health(
+                        json!({
+                            "type": "status",
+                            "connected": true,
+                            "screencasting": supports_screencast,
+                            "viewportWidth": vw,
+                            "viewportHeight": vh,
+                            "engine": eng,
+                            "recording": rec,
+                        }),
+                        &cast_health,
+                    )
+                };
+                let _ = frame_tx.send(status_message(*recording.lock().await).to_string());
+                // What the last status said, so a change (including one that comes only from time
+                // passing, like `stalled`) is announced once.
+                let mut announced = health_flags(&cast_health);
+                let mut recheck = tokio::time::interval_at(
+                    tokio::time::Instant::now() + RECHECK_PAINT,
+                    RECHECK_PAINT,
+                );
+                recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
                 let frame_tree_seed = seed_main_frame_id(
                     Arc::clone(&client_arc),
@@ -261,6 +467,10 @@ pub(super) async fn cdp_event_loop(
                         }
                         changed = shutdown_rx.changed() => {
                             if changed.is_err() || *shutdown_rx.borrow() {
+                                if holding_paint {
+                                    stop_keeping_tab_painting(&client_arc, session_id.as_deref(), &last_tabs).await;
+                                }
+                                cast_health.stop();
                                 if supports_screencast {
                                     let session_id = cdp_session_id.read().await.clone();
                                     let _ = client_arc
@@ -270,6 +480,22 @@ pub(super) async fn cdp_event_loop(
                                 let mut sc = screencasting.lock().await;
                                 *sc = false;
                                 return;
+                            }
+                        }
+                        _ = recheck.tick(), if supports_screencast => {
+                            // A tab can be hidden mid-cast, for example when
+                            // another tab comes to the front of its window.
+                            if cast_health.paint() != TabPaint::KeptVisible
+                                && cast_health.quiet_for(RECHECK_PAINT)
+                            {
+                                let paint = keep_tab_painting(&client_arc, session_id.as_deref()).await;
+                                holding_paint |= matches!(paint, TabPaint::KeptVisible | TabPaint::Hidden);
+                                cast_health.set_paint(paint);
+                            }
+                            let now = health_flags(&cast_health);
+                            if now != announced {
+                                announced = now;
+                                let _ = frame_tx.send(status_message(*recording.lock().await).to_string());
                             }
                         }
                         _ = client_notify.notified() => {
@@ -490,6 +716,12 @@ pub(super) async fn cdp_event_loop(
                                                     json: msg.to_string(),
                                                 },
                                             )));
+                                            cast_health.frame();
+                                            let now = health_flags(&cast_health);
+                                            if now != announced {
+                                                announced = now;
+                                                let _ = frame_tx.send(status_message(*recording.lock().await).to_string());
+                                            }
                                         }
                                     } else if evt.method == "Runtime.consoleAPICalled" {
                                         let level = evt.params.get("type")
@@ -543,6 +775,10 @@ pub(super) async fn cdp_event_loop(
                         }
                     }
                 }
+                if holding_paint {
+                    stop_keeping_tab_painting(&client_arc, session_id.as_deref(), &last_tabs).await;
+                }
+                cast_health.stop();
             } else {
                 carried_events = None;
                 drop(guard);
@@ -883,6 +1119,7 @@ mod tests {
             last_tabs.clone(),
             Arc::new(RwLock::new(engine.to_string())),
             Arc::new(Mutex::new(false)),
+            Arc::new(CastHealth::default()),
             shutdown_rx,
         ));
         client_notify.notify_one();
@@ -1453,6 +1690,142 @@ mod tests {
         stop_loop(harness).await;
     }
 
+    /// A page that reports `hidden` until focus emulation is on, when
+    /// `emulation_helps`, and otherwise stays hidden. Records each
+    /// focus-emulation call as `focus:true` / `focus:false`.
+    async fn hidden_tab_cdp(
+        emulation_helps: bool,
+        target_id: &'static str,
+    ) -> (Arc<CdpClient>, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://127.0.0.1:{}/devtools/browser/hidden",
+            listener.local_addr().unwrap().port()
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut tx, mut rx) = ws.split();
+            let mut emulating = false;
+            while let Some(Ok(Message::Text(text))) = rx.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let id = command["id"].as_u64().unwrap();
+                let result = match command["method"].as_str().unwrap() {
+                    "Runtime.evaluate" => {
+                        let hidden = !(emulating && emulation_helps);
+                        json!({ "result": { "value": if hidden { "hidden" } else { "visible" } } })
+                    }
+                    "Emulation.setFocusEmulationEnabled" => {
+                        emulating = command["params"]["enabled"] == true;
+                        recorded.lock().await.push(format!("focus:{emulating}"));
+                        json!({})
+                    }
+                    "Target.getTargetInfo" => json!({ "targetInfo": { "targetId": target_id } }),
+                    "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "F-MAIN" } } }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": id, "result": result }).to_string();
+                if tx.send(Message::Text(reply)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (Arc::new(CdpClient::connect(&url).await.unwrap()), calls)
+    }
+
+    struct HiddenTabLoop {
+        messages: broadcast::Receiver<String>,
+        health: Arc<CastHealth>,
+        calls: Arc<Mutex<Vec<String>>>,
+        shutdown: watch::Sender<bool>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn start_hidden_tab_loop(emulation_helps: bool, keep: &str) -> HiddenTabLoop {
+        let (client, calls) = hidden_tab_cdp(emulation_helps, "T-ACTIVE").await;
+        let (frame_tx, messages) = broadcast::channel(64);
+        let (frame_watch, _) = watch::channel(None);
+        let client_notify = Arc::new(tokio::sync::Notify::new());
+        let health = Arc::new(CastHealth::default());
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(cdp_event_loop(
+            frame_tx,
+            frame_watch,
+            Arc::new(super::super::ScreencastConfig::default()),
+            Arc::new(RwLock::new(Some(client))),
+            client_notify.clone(),
+            Arc::new(Mutex::new(false)),
+            Arc::new(Mutex::new(1)),
+            Arc::new(RwLock::new(Some("S-ACTIVE".to_string()))),
+            Arc::new(Mutex::new(1280)),
+            Arc::new(Mutex::new(720)),
+            Arc::new(RwLock::new(vec![
+                json!({ "tabId": "t1", "targetId": "T-ACTIVE", "active": true, "keep": keep }),
+            ])),
+            Arc::new(RwLock::new("chrome".to_string())),
+            Arc::new(Mutex::new(false)),
+            health.clone(),
+            shutdown_rx,
+        ));
+        client_notify.notify_one();
+        HiddenTabLoop {
+            messages,
+            health,
+            calls,
+            shutdown,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hidden_tab_is_kept_painting_while_streamed_and_released_after() {
+        let mut cast = start_hidden_tab_loop(true, "throttled").await;
+        let status = next_message_of_type(&mut cast.messages, "status").await;
+        assert_eq!(status["keptVisible"], true, "{status}");
+        assert_eq!(status["tabHidden"], false, "{status}");
+        assert_eq!(*cast.calls.lock().await, ["focus:true"]);
+
+        let _ = cast.shutdown.send(true);
+        cast.task.await.unwrap();
+        assert_eq!(*cast.calls.lock().await, ["focus:true", "focus:false"]);
+        assert_eq!(cast.health.fields()["keptVisible"], false);
+    }
+
+    #[tokio::test]
+    async fn test_release_leaves_a_live_kept_tab_emulated() {
+        let mut cast = start_hidden_tab_loop(true, "live").await;
+        next_message_of_type(&mut cast.messages, "status").await;
+        let _ = cast.shutdown.send(true);
+        cast.task.await.unwrap();
+        assert_eq!(*cast.calls.lock().await, ["focus:true"]);
+    }
+
+    #[tokio::test]
+    async fn test_tab_that_stays_hidden_is_reported_and_marked_stalled() {
+        let mut cast = start_hidden_tab_loop(false, "throttled").await;
+        let status = next_message_of_type(&mut cast.messages, "status").await;
+        assert_eq!(status["tabHidden"], true, "{status}");
+        assert_eq!(status["stalled"], false, "{status}");
+
+        let stalled = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                let status = next_message_of_type(&mut cast.messages, "status").await;
+                if status["stalled"] == true {
+                    return status;
+                }
+            }
+        })
+        .await
+        .expect("a cast with no frames should be reported stalled");
+        assert_eq!(stalled["tabHidden"], true, "{stalled}");
+        assert_eq!(stalled["lastFrameMs"], Value::Null, "{stalled}");
+
+        let _ = cast.shutdown.send(true);
+        cast.task.await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_unanswered_frame_tree_seed_does_not_block_shutdown() {
         let client = silent_frame_tree_cdp().await;
@@ -1474,6 +1847,7 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
             Arc::new(RwLock::new("chrome".to_string())),
             Arc::new(Mutex::new(false)),
+            Arc::new(CastHealth::default()),
             shutdown_rx,
         ));
         client_notify.notify_one();

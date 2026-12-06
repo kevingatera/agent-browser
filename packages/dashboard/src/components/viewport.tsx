@@ -44,6 +44,7 @@ import {
   browserConnectedAtom,
   screencastingAtom,
   recordingAtom,
+  castProblemAtom,
   streamEngineAtom,
   streamTabsAtom,
   wsRefAtom,
@@ -128,6 +129,7 @@ export function Viewport() {
   const browserConnected = useAtomValue(browserConnectedAtom);
   const screencasting = useAtomValue(screencastingAtom);
   const recording = useAtomValue(recordingAtom);
+  const castProblem = useAtomValue(castProblemAtom);
   const engine = useAtomValue(streamEngineAtom);
   const tabs = useAtomValue(streamTabsAtom);
   const ws = useAtomValue(wsRefAtom);
@@ -662,7 +664,11 @@ export function Viewport() {
           <div className="text-center text-sm text-muted-foreground">
             {browserConnected
               ? LIVE_VIEW_ENGINES.has(engine)
-                ? "Waiting for frames..."
+                ? castProblem === "tabHidden"
+                  ? "The tab is hidden in Chrome, so it is not painting. Show it in Chrome or switch to it with agent-browser tab."
+                  : castProblem === "stalled"
+                    ? "Chrome has sent no frames for this tab yet."
+                    : "Waiting for frames..."
                 : `Screencast not available for ${engine}`
               : "No browser connected"}
           </div>
