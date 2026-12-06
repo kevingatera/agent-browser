@@ -273,6 +273,7 @@ pub struct StreamServer {
     firefox_tabs: Arc<FirefoxTabs>,
     last_engine: Arc<RwLock<String>>,
     recording: Arc<Mutex<bool>>,
+    cast_health: Arc<cdp_loop::CastHealth>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     cdp_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -381,6 +382,13 @@ impl StreamServer {
         self.last_tabs.read().await.clone()
     }
 
+    /// Frame and tab-visibility fields for `stream status`, plus the viewer count.
+    pub async fn cast_health(&self) -> serde_json::Map<String, Value> {
+        let mut fields = self.cast_health.fields();
+        fields.insert("viewers".into(), json!(*self.client_count.lock().await));
+        fields
+    }
+
     /// Check whether the server currently has active screencast running.
     pub async fn is_screencasting(&self) -> bool {
         *self.screencasting.lock().await
@@ -475,6 +483,7 @@ impl StreamServer {
         let firefox_tabs = Arc::new(FirefoxTabs::default());
         let last_engine = Arc::new(RwLock::new("chrome".to_string()));
         let recording = Arc::new(Mutex::new(false));
+        let cast_health = Arc::new(cdp_loop::CastHealth::default());
         let firefox_live = Arc::new(RwLock::new(None::<FirefoxLive>));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -492,6 +501,7 @@ impl StreamServer {
         let firefox_tabs_accept = firefox_tabs.clone();
         let last_engine_clone = last_engine.clone();
         let recording_clone = recording.clone();
+        let cast_health_accept = cast_health.clone();
         let accept_shutdown_rx = shutdown_rx.clone();
         let session_name_clone = session_id.clone();
         let frame_watch_accept = frame_watch_rx.clone();
@@ -514,6 +524,7 @@ impl StreamServer {
                 firefox_tabs_accept,
                 last_engine_clone,
                 recording_clone,
+                cast_health_accept,
                 accept_shutdown_rx,
                 session_name_clone,
             )
@@ -531,6 +542,7 @@ impl StreamServer {
         let last_tabs_bg = last_tabs.clone();
         let last_engine_bg = last_engine.clone();
         let recording_bg = recording.clone();
+        let cast_health_bg = cast_health.clone();
         let frame_watch_bg = frame_watch_tx.clone();
         let screencast_cfg_bg = screencast_config.clone();
         let cdp_task = tokio::spawn(async move {
@@ -548,6 +560,7 @@ impl StreamServer {
                 last_tabs_bg,
                 last_engine_bg,
                 recording_bg,
+                cast_health_bg,
                 shutdown_rx,
             )
             .await;
@@ -573,6 +586,7 @@ impl StreamServer {
                 firefox_tabs,
                 last_engine,
                 recording,
+                cast_health,
                 shutdown_tx,
                 accept_task: Mutex::new(Some(accept_task)),
                 cdp_task: Mutex::new(Some(cdp_task)),
@@ -632,15 +646,18 @@ impl StreamServer {
             *guard = engine.to_string();
         }
         let rec = *self.recording.lock().await;
-        let msg = json!({
-            "type": "status",
-            "connected": connected,
-            "screencasting": screencasting,
-            "viewportWidth": viewport_width,
-            "viewportHeight": viewport_height,
-            "engine": engine,
-            "recording": rec,
-        });
+        let msg = cdp_loop::with_health(
+            json!({
+                "type": "status",
+                "connected": connected,
+                "screencasting": screencasting,
+                "viewportWidth": viewport_width,
+                "viewportHeight": viewport_height,
+                "engine": engine,
+                "recording": rec,
+            }),
+            &self.cast_health,
+        );
         let _ = self.frame_tx.send(msg.to_string());
     }
 

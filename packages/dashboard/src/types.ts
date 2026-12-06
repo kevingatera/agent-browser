@@ -26,6 +26,10 @@ export interface StatusMessage {
   viewportHeight: number;
   engine?: string;
   recording?: boolean;
+  /** The streamed tab is hidden in Chrome and paints nothing. */
+  tabHidden?: boolean;
+  /** The screencast has sent no frame since it started a few seconds ago. */
+  stalled?: boolean;
 }
 
 export interface CommandMessage {

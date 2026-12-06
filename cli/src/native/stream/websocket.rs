@@ -15,6 +15,7 @@ use crate::native::bidi::stream::{self as firefox_stream, FirefoxLive};
 use crate::native::cdp::client::CdpClient;
 use crate::native::interaction::named_key_info;
 
+use super::cdp_loop::{with_health, CastHealth};
 use super::http::handle_http_request;
 use super::origin::is_allowed_ws_upgrade;
 use super::FirefoxTabs;
@@ -272,6 +273,7 @@ pub(super) async fn accept_loop(
     firefox_tabs: Arc<FirefoxTabs>,
     last_engine: Arc<RwLock<String>>,
     recording: Arc<Mutex<bool>>,
+    cast_health: Arc<CastHealth>,
     mut shutdown_rx: watch::Receiver<bool>,
     session_name: String,
 ) {
@@ -309,6 +311,7 @@ pub(super) async fn accept_loop(
                 let ft = firefox_tabs.clone();
                 let le = last_engine.clone();
                 let rec = recording.clone();
+                let health = cast_health.clone();
                 let shutdown_rx = shutdown_rx.clone();
                 let sn = session_name.clone();
 
@@ -331,6 +334,7 @@ pub(super) async fn accept_loop(
                         ft,
                         le,
                         rec,
+                        health,
                         shutdown_rx,
                         sn,
                     )
@@ -373,6 +377,7 @@ async fn handle_connection(
     firefox_tabs: Arc<FirefoxTabs>,
     last_engine: Arc<RwLock<String>>,
     recording: Arc<Mutex<bool>>,
+    cast_health: Arc<CastHealth>,
     shutdown_rx: watch::Receiver<bool>,
     session_name: Arc<str>,
 ) {
@@ -404,6 +409,7 @@ async fn handle_connection(
             last_tabs,
             last_engine,
             recording,
+            cast_health,
             shutdown_rx,
         )
         .await;
@@ -444,6 +450,7 @@ async fn handle_ws_client(
     last_tabs: Arc<RwLock<Vec<Value>>>,
     last_engine: Arc<RwLock<String>>,
     recording: Arc<Mutex<bool>>,
+    cast_health: Arc<CastHealth>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let callback =
@@ -509,15 +516,18 @@ async fn handle_ws_client(
         let vh = *viewport_height.lock().await;
         let eng = last_engine.read().await.clone();
         let rec = *recording.lock().await;
-        let status = json!({
-            "type": "status",
-            "connected": connected,
-            "screencasting": sc,
-            "viewportWidth": vw,
-            "viewportHeight": vh,
-            "engine": eng,
-            "recording": rec,
-        });
+        let status = with_health(
+            json!({
+                "type": "status",
+                "connected": connected,
+                "screencasting": sc,
+                "viewportWidth": vw,
+                "viewportHeight": vh,
+                "engine": eng,
+                "recording": rec,
+            }),
+            &cast_health,
+        );
         let _ = ws_tx.send(Message::Text(status.to_string())).await;
 
         let tabs = last_tabs.read().await;
